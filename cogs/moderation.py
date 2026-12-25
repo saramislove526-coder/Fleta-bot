@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+from collections import deque
 import logging
 import os
 import re
@@ -17,6 +18,7 @@ from services.moderation import (
     check_moderation_permissions,
     default_action,
     detect_rule_violation,
+    repeat_count_in_window,
 )
 from ui.confirm_view import ConfirmView
 
@@ -25,6 +27,7 @@ log = logging.getLogger(__name__)
 AUDIT_CHANNEL_ID = int(os.getenv("MOD_AUDIT_CHANNEL_ID", "0") or 0)
 _REVIEW_COOLDOWN_SECONDS = 600
 _last_review_at: dict[tuple[int, int], float] = {}
+_recent_repeats: dict[tuple[int, int], deque] = {}
 
 
 def _clean_reason(reason: str | None, limit: int = 500) -> str:
@@ -391,9 +394,15 @@ class Moderation(commands.Cog):
         try:
             mentions = len(re.findall(r"<@!?&?\d+>|@(?:everyone|here)", content))
             links = len(re.findall(r"https?://", content))
+            repeat_count = repeat_count_in_window(
+                _recent_repeats,
+                (message.guild.id, message.author.id),
+                content,
+                time.time(),
+            )
             violations = detect_rule_violation(
                 content,
-                repeat_count=1,
+                repeat_count=repeat_count,
                 mention_count=mentions,
                 link_count=links,
             )

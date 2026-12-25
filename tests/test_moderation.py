@@ -7,6 +7,7 @@ from database import database as dbmod
 from services.moderation import (
     check_moderation_permissions,
     detect_rule_violation,
+    repeat_count_in_window,
 )
 
 
@@ -46,6 +47,17 @@ def test_detection_never_recommends_automatic_action():
     from services.moderation import default_action
 
     assert all(default_action(v) == "review" for v in violations)
+
+
+def test_repeat_count_window_counts_only_recent_identical_messages():
+    history = {}
+    key = (1, 2)
+    assert repeat_count_in_window(history, key, "도배", 100.0) == 1
+    assert repeat_count_in_window(history, key, "도배", 110.0) == 2
+    assert repeat_count_in_window(history, key, "다른 말", 120.0) == 1
+    assert repeat_count_in_window(history, key, "도배", 121.0) == 3
+    assert repeat_count_in_window(history, key, "도배", 141.0) == 2  # 100/110은 창 밖
+    assert repeat_count_in_window(history, key, "도배", 200.0) == 1
 
 
 def test_permission_check_allows_only_proper_hierarchy_and_permissions():

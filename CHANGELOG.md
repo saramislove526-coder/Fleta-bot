@@ -17,6 +17,7 @@
 - **호스팅 제어 골격** (`cogs/hosting.py`, `services/hosting.py`):
   - `/mc status|start|stop|logs|backup`, `/site status` 추가. 기본 비활성이며 봇은 셸 대신 좁은 에이전트 API만 사용합니다. 버전/자원 허용 목록과 감사 로그를 포함합니다.
 - **알람 수정** (`cogs/alarms.py`, `database/database.py`): `/alarm update`(시간/메모/반복), 소유자/미래 시각 검사.
+- **자동 검토 반복 도배 집계** (`services/moderation.py`, `cogs/moderation.py`): 최근 30초 내 동일 내용 3회를 반복 스팸으로 집계. **실제 디스코드 검증 런북** (`docs/real-discord-verification.md`) 추가.
 
 ### Fixed
 - `/profile` 역할 목록에서 `@everyone`을 제외했습니다.

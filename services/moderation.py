@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
@@ -35,6 +36,27 @@ class Violation:
 
     def as_dict(self) -> dict:
         return {"rule": self.rule, "severity": self.severity, "evidence": self.evidence}
+
+
+def repeat_count_in_window(
+    history: dict,
+    key: tuple,
+    content: str,
+    now: float,
+    *,
+    window: float = 30.0,
+    maxlen: int = 20,
+) -> int:
+    """같은 내용이 window 안에 몇 번 왔는지 센다(자동 검토의 반복 도배 탐지용).
+
+    history는 호출 측이 소유하는 dict이며, key별 deque에 (시각, 정규화 내용)을 쌓는다.
+    """
+    normalized = " ".join((content or "").split())
+    bucket = history.setdefault(key, deque(maxlen=maxlen))
+    bucket.append((now, normalized))
+    while bucket and now - bucket[0][0] > window:
+        bucket.popleft()
+    return sum(1 for _ts, text in bucket if text == normalized)
 
 
 def _clip(text: str, limit: int = 200) -> str:
