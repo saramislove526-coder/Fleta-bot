@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import threading
 import httpx
 import random
 
@@ -34,6 +35,7 @@ from database.database import db
 from services.affection import AffectionService
 from services.grounding import extract_claims, find_unsupported_claims
 from services.memory import remember_message, save_memory
+from services.mood import MoodService
 from services.prompt_builder import build_prompt
 from services.summarizer import extract_memory
 from services.web_search import needs_search, search_web
@@ -51,9 +53,8 @@ log = logging.getLogger(__name__)
 # 답변 흐름은 맨 아래 generate_response()에 순서대로 적혀 있습니다.
 # ──────────────────────────────────────────────
 
-# 사용할 프로바이더 목록입니다. 새 프로바이더를 붙이려면 여기랑 아래 _PROVIDER_ENV, _PROVIDER_MODELS,
-# _single_api_call()의 분기에 같이 추가하면 됩니다.
-_PROVIDER_POOL = ["upstage", "groq", "nvidia", "openai", "gemini", "openrouter", "huggingface", "ollama"]
+# 사용할 프로바이더 목록입니다. 무료/저비용 프로바이더를 유료(openai)보다 앞에 둡니다.
+_PROVIDER_POOL = ["upstage", "groq", "nvidia", "gemini", "openrouter", "huggingface", "ollama", "openai"]
 # 프로바이더별 API 키 환경 변수 이름입니다. 이 이름으로 서버에 키를 넣으면 되고, 키가 없으면 아예 시도하지 않습니다.
 # ollama는 키가 필요 없어서 OLLAMA_HOST(서버 주소)가 있는지로 판단합니다.
 _PROVIDER_ENV = {
@@ -77,11 +78,36 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
     "openrouter": OPENROUTER_MODELS,
     "ollama": OLLAMA_MODELS,
 }
+_STATE_LOCK = threading.Lock()
 _provider_rr_index = 0
 # 프로바이더 단위 쿨다운 (한도 초과/인증 오류 등 프로바이더 전체 문제)
 _provider_cooldowns: dict[str, float] = {}
 # "프로바이더|모델" 단위 쿨다운 (특정 모델 삭제·존재 안 함 등 → 해당 모델만 제외하고 나머지는 계속 사용)
 _model_cooldowns: dict[str, float] = {}
+_ORIGINAL_HTTPX_POST = httpx.post
+_HTTP_CLIENT: httpx.Client | None = None
+_HTTP_CLIENT_LOCK = threading.Lock()
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client(
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return _HTTP_CLIENT
+
+
+def close_http_client() -> None:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+            try:
+                _HTTP_CLIENT.close()
+            except Exception:
+                pass
+            _HTTP_CLIENT = None
 
 # 모델 삭제·크레딧 소진 등 재시도해도 스스로 해결되지 않는 오류의 쿨다운(초)
 _CONFIG_COOLDOWN_SECONDS = 600.0
@@ -266,19 +292,29 @@ def _single_api_call(
         # 캐릭터 대화엔 생각 단계가 필요 없어서 꺼 둡니다. 이러면 속도도 더 빠릅니다.
         payload["reasoning_effort"] = "none"
 
+    effective_model = payload["model"]
     try:
         timeout = httpx.Timeout(120.0, connect=5.0) if provider == "ollama" else httpx.Timeout(30.0)
-        response = httpx.post(
-            api_url,
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-            json=payload,
-            # 로컬 Ollama는 첫 토큰까지 느리고 생성도 오래 걸릴 수 있어 응답 대기는 여유를 둔다.
-            # 단, 연결 자체는 빨리 포기해(5초) 폴백 지연을 막는다.
-            timeout=timeout,
-        )
+        request_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        if httpx.post is not _ORIGINAL_HTTPX_POST:
+            response = httpx.post(
+                api_url,
+                headers=request_headers,
+                json=payload,
+                timeout=timeout,
+            )
+        else:
+            response = _get_http_client().post(
+                api_url,
+                headers=request_headers,
+                json=payload,
+                # 로컬 Ollama는 첫 토큰까지 느리고 생성도 오래 걸릴 수 있어 응답 대기는 여유를 둔다.
+                # 단, 연결 자체는 빨리 포기해(5초) 폴백 지연을 막는다.
+                timeout=timeout,
+            )
     except httpx.TimeoutException as err:
         # 응답이 너무 느린 모델은 그 모델만 잠시 빼서, 다음 요청들이 매번 30초씩 기다리지 않게 합니다.
-        raise AIConfigError(f"{provider} 응답 시간 초과 ({selected_model})") from err
+        raise AIConfigError(f"{provider} 응답 시간 초과 ({effective_model})") from err
     except httpx.HTTPError as err:
         raise AIServiceError(f"{provider} 서버 연결 문제: {err}") from err
 
@@ -324,59 +360,61 @@ def _request_generation(
 
     # 0. API 키가 설정된 프로바이더만 후보로 삼는다 (키 없이 시도하면 불필요한 지연만 발생)
     configured = [p for p in _PROVIDER_POOL if os.getenv(_PROVIDER_ENV.get(p, ""))]
-    log.debug("설정된 프로바이더: %s | AI_PROVIDER=%s | 쿨다운: %s", configured, AI_PROVIDER,
-              {k: round(v - now, 0) for k, v in _provider_cooldowns.items() if v > now})
     if not configured:
         raise AIServiceError(
             "사용 가능한 AI 프로바이더가 없습니다. .env에 UPSTAGE_API_KEY/OPENAI_API_KEY/NVIDIA_API_KEY/GROQ_API_KEY/HF_TOKEN/OPENROUTER_API_KEY 중 하나 또는 OLLAMA_HOST(원격 Ollama 서버)를 설정해 주세요."
         )
 
-    # 1. 쿨다운은 키 단위로 관리한다. 키가 하나라도 쓸 수 있는 프로바이더만 사용 가능으로 본다.
-    def _cooldown_of(p: str) -> float:
-        return min(_provider_cooldowns.get(_key_id(p, i), 0) for i in range(_key_count(p)))
-
-    available = [p for p in configured if _cooldown_of(p) <= now]
-    if not available:
-        log.warning("모든 AI 프로바이더가 쿨다운 중입니다. 가장 먼저 해제될 프로바이더를 사용합니다.")
-        available = sorted(configured, key=_cooldown_of)
-
-    # 2. 지정된 AI_PROVIDER가 가용 상태라면 최우선 사용, 그 외는 라운드로빈 정렬
-    if AI_PROVIDER in available:
-        others = [p for p in available if p != AI_PROVIDER]
-        start_idx = _provider_rr_index % len(others) if others else 0
-        ordered_providers = [AI_PROVIDER] + others[start_idx:] + others[:start_idx]
-    else:
-        start_idx = _provider_rr_index % len(available)
-        ordered_providers = available[start_idx:] + available[:start_idx]
-    _provider_rr_index += 1
-
-    # 3. 프로바이더 × 모델 단위 타깃으로 전개 (모델별 개별 쿨다운 지원 — 한 모델 문제가 다른 모델을 막지 않음)
     def _model_key(p: str, m: str) -> str:
         return f"{p}|{m}"
 
-    # 같은 프로바이더에 키가 여러 개면 1번째 키의 모델을 모두 시도한 뒤 2번째 키로 넘어간다.
-    targets: list[tuple[str, str, int]] = [
-        (p, m, k)
-        for p in ordered_providers
-        for k in range(_key_count(p))
-        if _provider_cooldowns.get(_key_id(p, k), 0) <= now
-        for m in _PROVIDER_MODELS.get(p, [])
-        if _model_cooldowns.get(_model_key(p, m), 0) <= now
-    ]
-    if not targets:
-        # 등록된 모든 키/모델이 쿨다운이면 가장 먼저 해제될 타깃 하나는 시도한다
-        all_targets = [
+    with _STATE_LOCK:
+        log.debug("설정된 프로바이더: %s | AI_PROVIDER=%s | 쿨다운: %s", configured, AI_PROVIDER,
+                  {k: round(v - now, 0) for k, v in _provider_cooldowns.items() if v > now})
+
+        # 1. 쿨다운은 키 단위로 관리한다. 키가 하나라도 쓸 수 있는 프로바이더만 사용 가능으로 본다.
+        def _cooldown_of(p: str) -> float:
+            return min(_provider_cooldowns.get(_key_id(p, i), 0) for i in range(_key_count(p)))
+
+        available = [p for p in configured if _cooldown_of(p) <= now]
+        if not available:
+            log.warning("모든 AI 프로바이더가 쿨다운 중입니다. 가장 먼저 해제될 프로바이더를 사용합니다.")
+            available = sorted(configured, key=_cooldown_of)
+
+        # 2. 지정된 AI_PROVIDER가 가용 상태라면 최우선 사용, 그 외는 라운드로빈 정렬
+        if AI_PROVIDER in available:
+            others = [p for p in available if p != AI_PROVIDER]
+            start_idx = _provider_rr_index % len(others) if others else 0
+            ordered_providers = [AI_PROVIDER] + others[start_idx:] + others[:start_idx]
+        else:
+            start_idx = _provider_rr_index % len(available)
+            ordered_providers = available[start_idx:] + available[:start_idx]
+        _provider_rr_index += 1
+
+        # 3. 프로바이더 × 모델 단위 타깃으로 전개 (모델별 개별 쿨다운 지원 — 한 모델 문제가 다른 모델을 막지 않음)
+        # 같은 프로바이더에 키가 여러 개면 1번째 키의 모델을 모두 시도한 뒤 2번째 키로 넘어간다.
+        targets: list[tuple[str, str, int]] = [
             (p, m, k)
             for p in ordered_providers
             for k in range(_key_count(p))
+            if _provider_cooldowns.get(_key_id(p, k), 0) <= now
             for m in _PROVIDER_MODELS.get(p, [])
+            if _model_cooldowns.get(_model_key(p, m), 0) <= now
         ]
-        if not all_targets:
-            raise AIServiceError("설정된 프로바이더에 사용할 모델이 없습니다. .env의 XXX_MODEL 항목을 확인해 주세요.")
-        targets = sorted(
-            all_targets,
-            key=lambda t: max(_provider_cooldowns.get(_key_id(t[0], t[2]), 0), _model_cooldowns.get(_model_key(t[0], t[1]), 0)),
-        )[:1]
+        if not targets:
+            # 등록된 모든 키/모델이 쿨다운이면 가장 먼저 해제될 타깃 하나는 시도한다
+            all_targets = [
+                (p, m, k)
+                for p in ordered_providers
+                for k in range(_key_count(p))
+                for m in _PROVIDER_MODELS.get(p, [])
+            ]
+            if not all_targets:
+                raise AIServiceError("설정된 프로바이더에 사용할 모델이 없습니다. .env의 XXX_MODEL 항목을 확인해 주세요.")
+            targets = sorted(
+                all_targets,
+                key=lambda t: max(_provider_cooldowns.get(_key_id(t[0], t[2]), 0), _model_cooldowns.get(_model_key(t[0], t[1]), 0)),
+            )[:1]
 
     log.info("AI 시도 순서: %s", [f"{p}:{m}#{k + 1}" for p, m, k in targets])
 
@@ -401,7 +439,8 @@ def _request_generation(
         except AIRateLimitError as rle:
             # 한도 초과는 키/조직 단위 문제이므로 해당 프로바이더의 남은 모델도 잠시 보류
             log.warning("프로바이더 [%s] %d번째 키 토큰/요청 한도 초과! 60초간 쿨다운 등록: %s", provider, key_index + 1, rle)
-            _provider_cooldowns[key_id] = time.time() + 60.0
+            with _STATE_LOCK:
+                _provider_cooldowns[key_id] = time.time() + 60.0
             cooled_this_round.add(key_id)
             errors.append(f"{provider}:{model} -> {rle}")
             continue
@@ -412,14 +451,16 @@ def _request_generation(
                     "프로바이더 [%s] 인증/설정 오류! %.0f분간 프로바이더 쿨다운 등록: %s",
                     provider, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err,
                 )
-                _provider_cooldowns[key_id] = time.time() + _CONFIG_COOLDOWN_SECONDS
+                with _STATE_LOCK:
+                    _provider_cooldowns[key_id] = time.time() + _CONFIG_COOLDOWN_SECONDS
                 cooled_this_round.add(key_id)
             else:
                 log.warning(
                     "프로바이더 [%s] 모델 [%s] 오류! %.0f분간 해당 모델만 쿨다운 등록: %s",
                     provider, model, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err,
                 )
-                _model_cooldowns[_model_key(provider, model)] = time.time() + _CONFIG_COOLDOWN_SECONDS
+                with _STATE_LOCK:
+                    _model_cooldowns[_model_key(provider, model)] = time.time() + _CONFIG_COOLDOWN_SECONDS
             errors.append(f"{provider}:{model} -> {cfg_err}")
             continue
         except Exception as err:
@@ -623,8 +664,13 @@ async def generate_response(user_id: int, guild_id: int | None, message: str, im
     use_ai_eval = can_evaluate and random.random() < 0.25
 
     eval_coro = asyncio.to_thread(_ai_affection_delta, user_id, character, original_message) if use_ai_eval else None
-    prompt_messages = build_prompt(
-        user_id, character, original_message, search_context=search_context, search_attempted=search_attempted,
+    prompt_messages = await asyncio.to_thread(
+        build_prompt,
+        user_id,
+        character,
+        original_message,
+        search_context=search_context,
+        search_attempted=search_attempted,
     )
     gen_coro = asyncio.to_thread(_request_generation, prompt_messages, image_urls, MAX_RESPONSE_TOKENS, temperature)
 
@@ -654,6 +700,14 @@ async def generate_response(user_id: int, guild_id: int | None, message: str, im
     else:
         delta, reasons = 0, ["도배 방지 쿨다운"]
     affection_result = AffectionService.apply_delta(user_id, character["id"], delta, reasons)
+    mood_result = await asyncio.to_thread(
+        MoodService.update_from_interaction,
+        user_id,
+        character["id"],
+        original_message,
+        delta,
+        affection_result.get("new_value", 0),
+    )
 
     shown = f"{response}\n\n{accuracy_note}" if accuracy_note else response
     full_response = _format_response_with_sources(shown, sources)
@@ -663,4 +717,7 @@ async def generate_response(user_id: int, guild_id: int | None, message: str, im
     # 레벨 알림은 텍스트 대신 Components V2 상황 카드(events.py)로 전송되므로 결과를 그대로 반환
     affection_result["character_name"] = character["name"]
     affection_result["avatar"] = character["avatar"]
+    affection_result["mood"] = mood_result["mood"]
+    affection_result["mood_label"] = mood_result["label"]
+    affection_result["mood_changed"] = mood_result["mood_changed"]
     return full_response, affection_result

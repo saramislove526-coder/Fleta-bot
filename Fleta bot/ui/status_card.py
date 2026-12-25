@@ -12,13 +12,16 @@ def build_affection_card(result: dict) -> discord.ui.LayoutView:
     delta = result.get("delta", 0)
     old_value = result.get("old_value", 0)
     new_value = result.get("new_value", 0)
-    mood = "✨" if delta > 0 else "💧"
+    mood_emoji = "✨" if delta > 0 else "💧"
+    mood_label = result.get("mood_label")
+    mood_suffix = f"\n현재 기분: **{mood_label}**" if mood_label else ""
 
-    header = discord.ui.TextDisplay(f"### {mood} {name}와의 관계에 변화가 있어요")
+    header = discord.ui.TextDisplay(f"### {mood_emoji} {name}와의 관계에 변화가 있어요")
     change = discord.ui.TextDisplay(
         f"**호감도 {old_value}** ➡️ **{new_value}** ({delta:+d})\n"
         f"{affection_bar(new_value)}\n"
         f"{result.get('old_level', '-')} ➡️ **{result.get('new_level', '-')}**"
+        f"{mood_suffix}"
     )
 
     avatar = result.get("avatar") or None

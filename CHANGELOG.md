@@ -2,6 +2,33 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [Stage 2 ~ 4 & Stage 5 Core] - 2026-12-25
+
+### Added
+- **SQLite 캐릭터 기분(Mood) 시스템** (`database/database.py`, `services/mood.py`):
+  - `moods` 테이블 및 `MoodService` 추가 (`기쁨`, `설렘`, `평온`, `장난`, `걱정`, `삐짐`, `피곤` 7종 상태).
+  - 추가 LLM API 호출 없이 대화 맥락·호감도 변화·시간대·경과 시간 자연 감쇠로 기분을 갱신하고, `prompt_builder.py`, `/status`, `/character current`, `ui/status_card.py`에 반영했습니다.
+- **기억 관리 슬래시 명령어** (`cogs/ai.py`, `services/memory.py`, `database/database.py`):
+  - `/memory list`, `/memory add`, `/memory remove`, `/memory clear` 명령어 추가.
+  - 기존 `memories` 테이블에 `category`, `created_at` 컬럼 자동 마이그레이션 추가.
+- **캐릭터 프로필 수정 & 페이지네이션 UI** (`cogs/character.py`, `ui/character_modal.py`, `ui/character_view.py`):
+  - `/character edit` 및 `db.update_character()` 추가 (인자 직접 수정 또는 옵션 생략 시 기존 값이 채워진 `CharacterModal` 오픈).
+  - `CharacterModal`에 `세계관(world)` 필드 및 `initial` 기본값 지원 추가.
+  - `CharacterView`에 25개 초과 캐릭터 자동 페이지네이션(`◀ 이전` / `다음 ▶`) 및 요청자 권한 검증 추가.
+- **`.env.example` 추가**: 무료 AI 추론 프로바이더 우선 설정 가이드 제공.
+- **Stage 2~4 단위 테스트** (`tests/test_stage2_to_4.py`) 10개 추가.
+
+### Improved
+- **동시성·커넥션 풀링·무료 AI 우선 라우팅** (`services/ai_service.py`):
+  - `_STATE_LOCK`으로 라운드로빈 인덱스 및 프로바이더/모델 쿨다운 딕셔너리 동시 접근 보호.
+  - 공유 `httpx.Client` 커넥션 풀 적용 (단위 테스트용 `httpx.post` 패치 호환 유지).
+  - `_PROVIDER_POOL`에서 유료 `openai`를 후순위로 배치해 무료/무료티어 프로바이더 우선 사용.
+  - `generate_response()`의 `build_prompt` 및 `MoodService` 업데이트를 워커 스레드(`asyncio.to_thread`)로 오프로드.
+- **안정적 종료/재시작 및 미러 엔트리포인트 동기화** (`bot.py`, `Fleta bot/bot.py`, `cogs/help.py`):
+  - 봇 종료/재시작 시 HTTP 클라이언트 및 SQLite 스레드 연결 정리 추가.
+  - `Fleta bot/bot.py`에 누락되어 있던 `cogs.utility` 등록.
+  - `/help` 임베드 안내에 `/character edit`, `/memory` 명령어 반영.
+
 ## [Stage 1] - 2026-12-25
 
 ### Fixed

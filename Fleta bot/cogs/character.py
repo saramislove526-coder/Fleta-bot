@@ -10,6 +10,8 @@ from discord.ext import commands
 from config import MAX_CHARACTER_NAME_LENGTH, PUBLIC_CHARACTER_CHANNEL_ID
 from database.database import db
 from services.affection import AffectionService
+from services.mood import MoodService
+from ui.character_modal import CharacterModal
 from ui.character_view import CharacterView
 from utils.embeds import affection_bar
 from utils.helpers import check_character_safety, sanitize_character_field
@@ -264,16 +266,179 @@ class Character(commands.Cog):
             ephemeral=True,
        )
 
+    async def _apply_character_updates(
+        self,
+        interaction: discord.Interaction,
+        character,
+        *,
+        new_name: str | None = None,
+        description: str | None = None,
+        personality: str | None = None,
+        speech: str | None = None,
+        world: str | None = None,
+        avatar: str | None = None,
+        public: bool | None = None,
+    ):
+        updates: dict[str, object] = {}
+        fields_to_check: list[tuple[str, str]] = []
+
+        if new_name is not None:
+            cleaned_name = new_name.strip()
+            if not cleaned_name or len(cleaned_name) > MAX_CHARACTER_NAME_LENGTH:
+                await interaction.response.send_message(
+                    f"이름은 1~{MAX_CHARACTER_NAME_LENGTH}자로 입력해 주세요.", ephemeral=True
+                )
+                return
+            if cleaned_name.casefold() != (character["name"] or "").casefold():
+                if db.get_character_by_name(interaction.user.id, cleaned_name):
+                    await interaction.response.send_message("같은 이름의 캐릭터가 이미 있습니다.", ephemeral=True)
+                    return
+            fields_to_check.append(("이름", cleaned_name))
+            updates["name"] = cleaned_name
+
+        for label, key, raw_val in (
+            ("소개", "description", description),
+            ("성격", "personality", personality),
+            ("말투", "speech", speech),
+            ("세계관", "world", world),
+        ):
+            if raw_val is not None:
+                fields_to_check.append((label, raw_val))
+                updates[key] = raw_val
+
+        for field_name, field_val in fields_to_check:
+            if error_msg := check_character_safety(field_val):
+                await interaction.response.send_message(
+                    f"🚫 캐릭터 {field_name}에 {error_msg} 건전한 설정을 입력해 주세요.", ephemeral=True
+                )
+                return
+
+        if "name" in updates:
+            updates["name"] = sanitize_character_field(str(updates["name"]))[:MAX_CHARACTER_NAME_LENGTH]
+        for key in ("description", "personality", "speech", "world"):
+            if key in updates:
+                updates[key] = sanitize_character_field(str(updates[key]))[:500]
+
+        if avatar is not None:
+            avatar_url = avatar.strip()
+            if avatar_url.lower() in ("", "none", "없음"):
+                updates["avatar"] = ""
+            elif not _is_valid_http_url(avatar_url):
+                await interaction.response.send_message(
+                    "아바타 URL은 `http://` 또는 `https://`로 시작하는 올바른 이미지 주소여야 합니다.",
+                    ephemeral=True,
+                )
+                return
+            else:
+                updates["avatar"] = avatar_url
+
+        if public is not None:
+            updates["is_public"] = 1 if public else 0
+
+        if not updates:
+            await interaction.response.send_message("변경할 내용이 없습니다.", ephemeral=True)
+            return
+
+        if not db.update_character(interaction.user.id, character["id"], **updates):
+            await interaction.response.send_message("캐릭터 정보를 수정하지 못했습니다.", ephemeral=True)
+            return
+
+        updated = db.get_character(character["id"])
+        embed = discord.Embed(
+            title=f"✏️ **{updated['name']}** 프로필 수정 완료",
+            description=f"**소개**: {updated['description'] or '소개 없음'}",
+            color=discord.Color.blurple(),
+        )
+        if updated["avatar"] and _is_valid_http_url(updated["avatar"]):
+            embed.set_thumbnail(url=updated["avatar"])
+        embed.add_field(name="성격", value=updated["personality"] or "없음", inline=True)
+        embed.add_field(name="말투", value=updated["speech"] or "없음", inline=True)
+        embed.add_field(name="세계관", value=updated["world"] or "없음", inline=False)
+        embed.add_field(name="공개 여부", value="공개" if updated["is_public"] else "비공개", inline=True)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @character.command(name="edit", description="내 캐릭터의 프로필을 수정합니다. (옵션 생략 시 수정 창 열기)")
+    @app_commands.describe(
+        target_name="수정할 내 캐릭터 이름",
+        new_name="새 이름 (선택)",
+        description="새 소개 (선택)",
+        personality="새 성격 (선택)",
+        speech="새 말투 (선택)",
+        world="새 세계관 (선택)",
+        avatar="새 아바타 URL (비우려면 '없음', 선택)",
+        public="공개 여부 변경 (선택)",
+    )
+    async def edit(
+        self,
+        interaction: discord.Interaction,
+        target_name: str,
+        new_name: str | None = None,
+        description: str | None = None,
+        personality: str | None = None,
+        speech: str | None = None,
+        world: str | None = None,
+        avatar: str | None = None,
+        public: bool | None = None,
+    ):
+        character = db.get_character_by_name(interaction.user.id, target_name.strip())
+        if not character:
+            await interaction.response.send_message("내가 만든 해당 이름의 캐릭터를 찾을 수 없습니다.", ephemeral=True)
+            return
+
+        if all(v is None for v in (new_name, description, personality, speech, world, avatar, public)):
+            async def _on_modal_submit(modal_interaction, m_name, m_desc, m_personality, m_speech, m_world):
+                await self._apply_character_updates(
+                    modal_interaction,
+                    character,
+                    new_name=m_name,
+                    description=m_desc,
+                    personality=m_personality,
+                    speech=m_speech,
+                    world=m_world,
+                )
+
+            modal = CharacterModal(
+                _on_modal_submit,
+                initial=dict(character),
+                title=f"캐릭터 수정: {character['name'][:28]}",
+            )
+            await interaction.response.send_modal(modal)
+            return
+
+        await self._apply_character_updates(
+            interaction,
+            character,
+            new_name=new_name,
+            description=description,
+            personality=personality,
+            speech=speech,
+            world=world,
+            avatar=avatar,
+            public=public,
+        )
+
     @character.command(name="list", description="내 캐릭터 목록을 봅니다.")
     async def list_characters(self, interaction):
         characters = db.get_user_characters(interaction.user.id)
         if not characters:
             await interaction.response.send_message("아직 만든 캐릭터가 없습니다. `/character create`로 먼저 만들어 주세요.", ephemeral=True); return
-        embed = discord.Embed(title=f"🎭 내 캐릭터 ({len(characters)}개)", color=discord.Color.blurple())
-        for c in characters[:25]:
-            embed.add_field(name=c["name"], value=f"{c['description'] or '소개 없음'}\n공개: {'예' if c['is_public'] else '아니오'}", inline=False)
-        embed.set_footer(text="아래 메뉴에서 바로 선택하거나 `/character select`을 사용하세요.")
-        view = CharacterView(characters, self._handle_public_character_selection)
+        total_count = len(characters)
+
+        def _build_embed(page_items, page, total_pages):
+            suffix = f" ({page + 1}/{total_pages}페이지)" if total_pages > 1 else ""
+            embed = discord.Embed(title=f"🎭 내 캐릭터 ({total_count}개){suffix}", color=discord.Color.blurple())
+            for c in page_items:
+                embed.add_field(name=c["name"], value=f"{c['description'] or '소개 없음'}\n공개: {'예' if c['is_public'] else '아니오'}", inline=False)
+            embed.set_footer(text="아래 메뉴에서 바로 선택하거나 `/character select`을 사용하세요.")
+            return embed
+
+        view = CharacterView(
+            characters,
+            self._handle_public_character_selection,
+            embed_builder=_build_embed,
+            owner_id=interaction.user.id,
+        )
+        embed = _build_embed(view._page_slice(), 0, view.total_pages)
         await interaction.response.send_message(embed=embed, view=view)
 
     @character.command(name="public", description="공개된 캐릭터를 검색하거나 둘러봅니다.")
@@ -292,16 +457,26 @@ class Character(commands.Cog):
                 return
             title = "🌍 공개 캐릭터"
 
-        embed = discord.Embed(title=title, color=discord.Color.green())
-        for c in characters:
-            owner_display = f"<@{c['owner_id']}>"
-            embed.add_field(
-                name=f"{c['name']} — {owner_display}",
-                value=f"{c['description'] or '소개 없음'}\n선택: `/character select {c['name']} {c['owner_id']}`",
-                inline=False,
-            )
-        embed.set_footer(text="같은 이름이 여러 개면 owner_id를 함께 입력해 주세요.")
-        view = CharacterView(characters, self._handle_public_character_selection)
+        def _build_embed(page_items, page, total_pages):
+            suffix = f" ({page + 1}/{total_pages}페이지)" if total_pages > 1 else ""
+            embed = discord.Embed(title=f"{title}{suffix}", color=discord.Color.green())
+            for c in page_items:
+                owner_display = f"<@{c['owner_id']}>"
+                embed.add_field(
+                    name=f"{c['name']} — {owner_display}",
+                    value=f"{c['description'] or '소개 없음'}\n선택: `/character select {c['name']} {c['owner_id']}`",
+                    inline=False,
+                )
+            embed.set_footer(text="같은 이름이 여러 개면 owner_id를 함께 입력해 주세요.")
+            return embed
+
+        view = CharacterView(
+            characters,
+            self._handle_public_character_selection,
+            embed_builder=_build_embed,
+            owner_id=interaction.user.id,
+        )
+        embed = _build_embed(view._page_slice(), 0, view.total_pages)
         await interaction.response.send_message(embed=embed, view=view)
 
     @character.command(name="current", description="현재 선택된 캐릭터 정보를 봅니다.")
@@ -311,6 +486,7 @@ class Character(commands.Cog):
             await interaction.response.send_message("선택된 캐릭터가 없습니다. `/character select`로 먼저 선택해 주세요.", ephemeral=True)
             return
         value = AffectionService.get(interaction.user.id, character["id"])
+        mood_state = MoodService.get(interaction.user.id, character["id"])
         embed = discord.Embed(title="🧠 현재 선택된 캐릭터", color=discord.Color.blurple())
         if character['avatar'] and _is_valid_http_url(character['avatar']):
             embed.set_thumbnail(url=character['avatar'])
@@ -318,6 +494,7 @@ class Character(commands.Cog):
         embed.add_field(name="소개", value=character['description'] or '소개 없음', inline=False)
         embed.add_field(name="성격", value=character['personality'] or '없음', inline=True)
         embed.add_field(name="말투", value=character['speech'] or '없음', inline=True)
+        embed.add_field(name="🎭 현재 기분", value=f"{mood_state['label']} ({mood_state['intensity']}/100)", inline=True)
         embed.add_field(name="세계관", value=character['world'] or '없음', inline=False)
         embed.add_field(
             name="💕 호감도",
@@ -389,9 +566,6 @@ class Character(commands.Cog):
             return
 
         await interaction.followup.send(f"🗑️ **{name}** 캐릭터를 삭제했습니다.", ephemeral=True)
-
-
-
 
 
 async def setup(bot): await bot.add_cog(Character(bot))

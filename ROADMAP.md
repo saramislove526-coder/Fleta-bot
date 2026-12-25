@@ -7,18 +7,19 @@
 
 ## 현재 아키텍처 요약
 
-- **진입점**: `main.py` → `bot.py` (`discord.py` `commands.Bot`, Cog 기반 구조, `SIGTER`/`SIGINT` 및 `/봇재시작` 지원)
+- **진입점**: `main.py` → `bot.py` (`discord.py` `commands.Bot`, Cog 기반 구조, `SIGINT`/`SIGTERM` 및 `/봇재시작` 지원, 종료 시 리소스 정리)
 - **Cog 계층** (`cogs/`):
-  - `ai.py`: `/status`, `/clear`
-  - `character.py`: `/character create|list|public|current|select|delete` + 포럼 채널 공개 게시
-  - `events.py`: `on_message` 멘션/답장/이름 호출 처리, 유휴 자동 주제 말걸기, 자연어 알람/GIF 감지, Components V2 호감도 카드 전송
-  - `alarms.py`: SQLite 기반 20초 주기 알람 루프 (1회성/매일/매주 반복)
+  - `ai.py`: `/status`, `/clear`, `/memory list|add|remove|clear`
+  - `character.py`: `/character create|edit|list|public|current|select|delete` + 포럼 채널 공개 게시 + 페이지네이션
+  - `events.py`: `on_message` 멘션/답장/이름 호출 처리, 유휴 자동 주제 말걸기, 자연어 알람/GIF 감지, Components V2 호감도·기분 카드 전송
+  - `alarms.py`: SQLite 기반 20초 주기 알람 루프 (1회성/매일/매주 반복, `fetch_channel` 폴백)
   - `admin.py`: `/sync`, `/set_log_channel`, `/set_chat_log_channel`, `/호출설정`, `/봇재시작`
   - `utility.py`: `/summarize`, `/poll`, `/serverinfo`, `/userinfo`, `/avatar`, `/dice`, `/choose`, `/translate`, `/calc`, `/ping`, `/gif`
   - `help.py`: `/help`
 - **서비스/데이터 계층** (`database/`, `services/`, `ui/`, `utils/`):
-  - SQLite (`WAL` 모드, thread-local 연결) 기반 유저/캐릭터/기억/대화/요약/호감도/알람/설정 저장
-  - 멀티 프로바이더 무료 우선 AI 폴백 체인 (`Upstage`, `Groq`, `NVIDIA`, `OpenAI`, `Gemini`, `OpenRouter`, `HuggingFace`, `Ollama`)
+  - SQLite (`WAL` 모드, thread-local 연결, 인덱스) 기반 유저/캐릭터/기억/대화/요약/호감도/기분/알람/설정 저장
+  - `MoodService` (`services/mood.py`): 추가 LLM 호출 없는 맥락·시간 감쇠 기반 캐릭터 기분 시스템
+  - 멀티 프로바이더 무료 우선 AI 폴백 체인 (`Upstage`, `Groq`, `NVIDIA`, `Gemini`, `OpenRouter`, `HuggingFace`, `Ollama` 우선, 유료 `OpenAI` 후순위) + 스레드 안전 라운드로빈/쿨다운 + `httpx.Client` 커넥션 풀
   - Tavily 기반 실시간 웹 검색 + 수치·날짜 근거 검증(`grounding.py`)
 
 > **참고**: `.github/workflows/python-checks.yml`이 루트 파일과 `Fleta bot/` 미러 디렉터리 주요 파일 간 `cmp` 일치를 검사하므로, 구조 정리 전까지는 모든 공유 수정분을 `Fleta bot/`에도 동일하게 동기화합니다.
@@ -38,22 +39,26 @@
 - [x] `cogs/utility.py` DM 환경 `/userinfo` 크래시 수정 및 `/calc`의 `eval()`을 안전한 `ast` 수식 파서로 교체
 - [x] Stage 1 회귀 방지 단위 테스트 추가 (`tests/test_stage1_fixes.py`)
 
-### Stage 2 — 기분(Mood) 시스템, SQLite 장기 기억 고도화 및 기억 관리 UI
-- [ ] **캐릭터 기분/감정 상태(Mood) 시스템**: SQLite `moods` 테이블(또는 `affection` 확장)로 유저×캐릭터별 기분 상태(예: 기쁨/평온/삐짐/설렘/피곤) 및 시간 감쇠·대화 맥락 기반 변화 추적, `prompt_builder`와 `/status`·상태 카드 연동
-- [ ] **기억 관리 슬래시 명령어**: `/memory list`, `/memory add`, `/memory remove` (유저가 저장된 기억을 직접 확인·추가·삭제 가능)
-- [ ] 기억 중요도/카테고리/타임스탬프 스키마 마이그레이션 및 오래된 중복 기억 자동 병합·정리
+### Stage 2 — 기분(Mood) 시스템, SQLite 장기 기억 고도화 및 기억 관리 UI ✅ (완료)
+- [x] **캐릭터 기분/감정 상태(Mood) 시스템**: SQLite `moods` 테이블 및 `services/mood.py`(`MoodService`) 구현 — 7가지 한국어 기분 상태, 대화 맥락·호감도 변화 연동, 시간 경과 자연 감쇠, 추가 AI API 호출 0회, `prompt_builder`·`/status`·`/character current`·상태 카드 연동
+- [x] **기억 관리 슬래시 명령어**: `/memory list`, `/memory add`, `/memory remove`, `/memory clear` 구현
+- [x] 기억 `category`/`created_at` 스키마 마이그레이션 및 분류 저장(`explicit`, `profile`, `preference`, `general`)
 
-### Stage 3 — 캐릭터 프로필 커스터마이징 & Discord UI/UX 개선
-- [ ] 미사용 상태인 `ui/character_modal.py` 연동 및 `/character edit` (모달/인자 기반 캐릭터 프로필 수정: 소개, 성격, 말투, 세계관, 아바타, 공개 여부)
-- [ ] `/character list` / `/character public` 페이지네이션(25개 초과 캐릭터 지원) 및 검색·필터 UX 개선
-- [ ] 유휴 자동 대화(`conversation_starter.py`)의 채널별 설정 및 호감도/기분 카드 디자인 다듬기
+### Stage 3 — 캐릭터 프로필 커스터마이징 & Discord UI/UX 개선 ✅ (완료)
+- [x] `ui/character_modal.py` 5필드(`이름`, `소개`, `성격`, `말투`, `세계관`) 및 수정용 기본값(`initial`) 지원으로 고도화
+- [x] `/character edit` 명령어 및 `db.update_character` 구현 (인자 직접 수정 + 옵션 생략 시 모달 창 오픈)
+- [x] `/character list` / `/character public` 25개 초과 캐릭터 자동 페이지네이션(`CharacterView`) 및 소유자 인터랙션 검증 적용
+- [x] `/help` 명령어 안내 최신화
 
-### Stage 4 — 동시성 최적화, 연결 풀링 및 무료 AI 추론 효율화
-- [ ] `ai_service.py`의 `_provider_rr_index` / 쿨다운 딕셔너리 스레드 락 보호 및 공유 `httpx.Client` 커넥션 풀 적용
-- [ ] 무료 AI 프로바이더 우선 라우팅/헬스 스코어링 강화, 불필요한 토큰 소비 절감, `build_prompt`/DB I/O 비동기 오프로드(`asyncio.to_thread`) 확대
-- [ ] `config.py` / `gif_service.py` 하드코딩 폴백 키 정리 및 `.env.example` 문서화
+### Stage 4 — 동시성 최적화, 연결 풀링 및 무료 AI 추론 효율화 ✅ (완료)
+- [x] `ai_service.py`의 `_provider_rr_index` 및 쿨다운 딕셔너리 스레드 락(`_STATE_LOCK`) 보호
+- [x] 공유 `httpx.Client` 커넥션 풀 적용 (기존 테스트 `httpx.post` 모킹 호환 유지)
+- [x] 무료/무료티어 프로바이더(`Groq`, `NVIDIA`, `Gemini`, `OpenRouter`, `HuggingFace`, `Ollama`)를 유료 `OpenAI`보다 우선 라우팅하도록 정렬
+- [x] `generate_response()`의 `build_prompt` 및 기분 갱신 호출을 `asyncio.to_thread`로 오프로드해 다중 유저 동시 응답 시 이벤트 루프 블로킹 방지
+- [x] `.env.example` 환경 변수 템플릿 추가
 
-### Stage 5 — 24/7 프로덕션 운영 준비 및 배포 안정화
-- [ ] `Fleta bot/` 중복 디렉터리 구조 정리 여부 검토 및 `.github/workflows/python-checks.yml` CI 파이프라인 고도화
-- [ ] 구조화 로깅, 그레이스풀 셧다운(진행 중 대화·알람·DB 커넥션 정리), 헬스체크/부하 테스트 추가
-- [ ] 상시 호스팅용 실행 가이드 및 배포 설정(`Dockerfile` / `Procfile` 등) 점검
+### Stage 5 — 24/7 프로덕션 운영 준비 및 배포 안정화 ✅ (기초 완료 / 배포 연동 선택)
+- [x] `bot.py` 및 `Fleta bot/bot.py` 종료·재시작 시 HTTP 커넥션 풀·SQLite 연결 정리(`finally`) 및 `cogs.utility` 누락 보완
+- [x] Stage 2~4 통합 단위 테스트(`tests/test_stage2_to_4.py`) 추가 및 전체 72개 테스트·CI `cmp` 검사 통과
+- [ ] (선택) 상시 호스팅 배포 시 `Fleta bot/` 미러 디렉터리 제거 여부 및 `Dockerfile`/클라우드 패널 시작 명령 최종 확인
+- [ ] (선택) `config.py` 내 `KLIPY_API_KEY` 기본 폴백 키를 환경 변수 전용으로 전환 검토 (사용자 확인 후 진행)

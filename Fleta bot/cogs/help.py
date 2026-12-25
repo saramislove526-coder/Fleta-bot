@@ -26,13 +26,15 @@ class Help(commands.Cog):
             inline=False
         )
         embed.add_field(
-            name="🎭 캐릭터",
+            name="🎭 캐릭터 · 기억",
             value=(
                 "`/character create` - 새 캐릭터 생성\n"
+                "`/character edit` - 내 캐릭터 프로필 수정 (모달/직접 입력)\n"
                 "`/character select` - 캐릭터 선택\n"
                 "`/character list` - 내 캐릭터 목록\n"
                 "`/character public` - 공개 캐릭터 검색\n"
-                "`/status` - 호감도/관계 확인\n"
+                "`/status` - 호감도/기분/관계 확인\n"
+                "`/memory list|add|remove|clear` - 캐릭터 기억 확인·관리\n"
                 "`/clear` - 대화 기록 초기화"
             ),
             inline=False

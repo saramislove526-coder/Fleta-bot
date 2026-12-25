@@ -4,24 +4,39 @@ from discord.ext import commands
 
 from database.database import db
 from services.affection import AffectionService
+from services.memory import clear_memories, delete_memory, get_memories_detailed, save_memory
+from services.mood import MoodService
 from ui.confirm_view import ConfirmView
 from utils.embeds import affection_bar
 from utils.helpers import truncate
 
 
+_CATEGORY_LABELS = {
+    "explicit": "명시",
+    "profile": "프로필",
+    "preference": "취향",
+    "general": "일반",
+}
+
+
 class AI(commands.Cog):
-    def __init__(self, bot): self.bot = bot
+    memory = app_commands.Group(name="memory", description="현재 캐릭터가 기억하는 내 정보를 관리합니다.")
+
+    def __init__(self, bot):
+        self.bot = bot
 
     @app_commands.command(name="status", description="선택한 캐릭터와의 관계 상태를 확인합니다.")
     async def status(self, interaction):
         character = db.get_selected_character(interaction.user.id)
         if not character:
             await interaction.response.send_message(
-                "선택된 캐릭터가 없습니다. `/character select`로 먼저 선택해 주세요.", ephemeral=True)
+                "선택된 캐릭터가 없습니다. `/character select`로 먼저 선택해 주세요.", ephemeral=True
+            )
             return
 
         user_id = interaction.user.id
         value = AffectionService.get(user_id, character["id"])
+        mood_state = MoodService.get(user_id, character["id"])
         memory_count = len(db.get_memories(user_id, character["id"], limit=1000))
         chat_count = db.count_conversations(user_id, character["id"])
 
@@ -30,6 +45,11 @@ class AI(commands.Cog):
             embed.set_thumbnail(url=character["avatar"])
         embed.add_field(name="💕 호감도", value=f"**{value}/100**\n{affection_bar(value)}", inline=False)
         embed.add_field(name="관계 단계", value=AffectionService.get_level(value), inline=True)
+        embed.add_field(
+            name="🎭 현재 기분",
+            value=f"{mood_state['label']} ({mood_state['intensity']}/100)",
+            inline=True,
+        )
         embed.add_field(name="🗂 저장된 기억", value=f"{memory_count}개", inline=True)
         embed.add_field(name="🗨 나눈 대화", value=f"{chat_count}통", inline=True)
         embed.add_field(name="소개", value=truncate(character["description"] or "소개 없음", 400), inline=False)
@@ -56,5 +76,107 @@ class AI(commands.Cog):
         elif view.confirmed is None:
             await interaction.followup.send("⌛ 시간이 지나 취소되었습니다.", ephemeral=True)
 
+    @memory.command(name="list", description="현재 캐릭터가 기억하고 있는 내 정보 목록을 봅니다.")
+    async def memory_list(self, interaction: discord.Interaction):
+        character = db.get_selected_character(interaction.user.id)
+        if not character:
+            await interaction.response.send_message(
+                "선택된 캐릭터가 없습니다. `/character select`로 먼저 선택해 주세요.", ephemeral=True
+            )
+            return
 
-async def setup(bot): await bot.add_cog(AI(bot))
+        rows = get_memories_detailed(interaction.user.id, character["id"])
+        if not rows:
+            await interaction.response.send_message(
+                f"📝 **{character['name']}**에게 아직 저장된 기억이 없습니다.\n`/memory add` 또는 대화 중 `기억해줘: ...`로 저장할 수 있어요.",
+                ephemeral=True,
+            )
+            return
+
+        lines = []
+        total_len = 0
+        for row in rows:
+            tag = _CATEGORY_LABELS.get(row.get("category") or "general", "일반")
+            line = f"`#{row['id']}` [{tag}] {truncate(row['memory'], 120)}"
+            if total_len + len(line) + 1 > 3800:
+                lines.append(f"… 외 {len(rows) - len(lines)}개 더 있음")
+                break
+            lines.append(line)
+            total_len += len(line) + 1
+
+        embed = discord.Embed(
+            title=f"🧠 {character['name']}의 기억 목록 ({len(rows)}개)",
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text="`/memory remove 번호`로 특정 기억만 지울 수 있어요.")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @memory.command(name="add", description="현재 캐릭터에게 꼭 기억할 내용을 직접 추가합니다.")
+    @app_commands.describe(content="캐릭터가 기억할 내용 (최대 500자)")
+    async def memory_add(self, interaction: discord.Interaction, content: str):
+        character = db.get_selected_character(interaction.user.id)
+        if not character:
+            await interaction.response.send_message(
+                "선택된 캐릭터가 없습니다. `/character select`로 먼저 선택해 주세요.", ephemeral=True
+            )
+            return
+
+        cleaned = " ".join((content or "").split()).strip()
+        if not cleaned:
+            await interaction.response.send_message("기억할 내용을 입력해 주세요.", ephemeral=True)
+            return
+
+        saved = save_memory(interaction.user.id, character["id"], cleaned, category="explicit")
+        if saved:
+            await interaction.response.send_message(
+                f"📝 **{character['name']}**의 기억에 저장했어요:\n> {truncate(cleaned, 300)}",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "이미 같은 내용이 기억되어 있어 중복 저장하지 않았어요.",
+                ephemeral=True,
+            )
+
+    @memory.command(name="remove", description="기억 목록에서 특정 번호의 기억을 삭제합니다.")
+    @app_commands.describe(memory_id="`/memory list`에 표시된 기억 번호(# 뒤 숫자)")
+    async def memory_remove(self, interaction: discord.Interaction, memory_id: int):
+        character = db.get_selected_character(interaction.user.id)
+        if not character:
+            await interaction.response.send_message(
+                "선택된 캐릭터가 없습니다. `/character select`로 먼저 선택해 주세요.", ephemeral=True
+            )
+            return
+
+        if delete_memory(interaction.user.id, character["id"], memory_id):
+            await interaction.response.send_message(f"🗑️ 기억 `#{memory_id}`을 삭제했습니다.", ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                f"기억 `#{memory_id}`을 찾을 수 없습니다. `/memory list`에서 번호를 확인해 주세요.",
+                ephemeral=True,
+            )
+
+    @memory.command(name="clear", description="현재 캐릭터에 저장된 내 기억을 모두 지웁니다.")
+    async def memory_clear(self, interaction: discord.Interaction):
+        character = db.get_selected_character(interaction.user.id)
+        if not character:
+            await interaction.response.send_message("선택된 캐릭터가 없습니다.", ephemeral=True)
+            return
+
+        view = ConfirmView(interaction.user.id)
+        await interaction.response.send_message(
+            f"⚠️ **{character['name']}**에게 저장된 장기 기억을 모두 삭제할까요?\n삭제하면 되돌릴 수 없습니다.",
+            view=view,
+            ephemeral=True,
+        )
+        await view.wait()
+        if view.confirmed:
+            removed = clear_memories(interaction.user.id, character["id"])
+            await interaction.followup.send(f"🧹 저장된 기억 **{removed}개**를 모두 지웠습니다.", ephemeral=True)
+        elif view.confirmed is None:
+            await interaction.followup.send("⌛ 시간이 지나 취소되었습니다.", ephemeral=True)
+
+
+async def setup(bot):
+    await bot.add_cog(AI(bot))

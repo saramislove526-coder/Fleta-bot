@@ -41,10 +41,17 @@ class Database:
             thread_id TEXT
         );
         CREATE TABLE IF NOT EXISTS memories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, character_id INTEGER, memory TEXT
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, character_id INTEGER, memory TEXT,
+            category TEXT DEFAULT 'general', created_at TEXT DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS affection (
             user_id INTEGER, character_id INTEGER, value INTEGER DEFAULT 0,
+            PRIMARY KEY (user_id, character_id)
+        );
+        CREATE TABLE IF NOT EXISTS moods (
+            user_id INTEGER, character_id INTEGER,
+            mood TEXT DEFAULT '평온', intensity INTEGER DEFAULT 50,
+            reason TEXT DEFAULT '', updated_at REAL DEFAULT 0,
             PRIMARY KEY (user_id, character_id)
         );
         CREATE TABLE IF NOT EXISTS conversations (
@@ -136,19 +143,19 @@ class Database:
         self.cursor.execute("SELECT * FROM characters WHERE owner_id = ? ORDER BY id DESC", (owner_id,))
         return self.cursor.fetchall()
 
-    def get_public_characters(self):
-        self.cursor.execute("SELECT * FROM characters WHERE is_public = 1 ORDER BY id DESC LIMIT 25")
+    def get_public_characters(self, limit: int = 100):
+        self.cursor.execute("SELECT * FROM characters WHERE is_public = 1 ORDER BY id DESC LIMIT ?", (limit,))
         return self.cursor.fetchall()
 
     def get_public_characters_with_threads(self):
         self.cursor.execute("SELECT id FROM characters WHERE is_public = 1 AND thread_id IS NOT NULL")
         return self.cursor.fetchall()
 
-    def search_public_characters(self, query):
+    def search_public_characters(self, query, limit: int = 100):
         query = f"%{query}%"
         self.cursor.execute(
-            "SELECT * FROM characters WHERE is_public = 1 AND (name LIKE ? OR description LIKE ? OR personality LIKE ? OR speech LIKE ? OR world LIKE ?) ORDER BY id DESC LIMIT 25",
-            (query, query, query, query, query),
+            "SELECT * FROM characters WHERE is_public = 1 AND (name LIKE ? OR description LIKE ? OR personality LIKE ? OR speech LIKE ? OR world LIKE ?) ORDER BY id DESC LIMIT ?",
+            (query, query, query, query, query, limit),
         )
         return self.cursor.fetchall()
 
@@ -174,8 +181,23 @@ class Database:
             self.conn.execute("DELETE FROM conversations WHERE character_id = ?", (character["id"],))
             self.conn.execute("DELETE FROM summaries WHERE character_id = ?", (character["id"],))
             self.conn.execute("DELETE FROM affection WHERE character_id = ?", (character["id"],))
+            self.conn.execute("DELETE FROM moods WHERE character_id = ?", (character["id"],))
             self.conn.execute("UPDATE users SET selected_character = NULL WHERE selected_character = ?", (character["id"],))
         return True
+
+    def update_character(self, owner_id: int, character_id: int, **fields) -> bool:
+        allowed = {"name", "description", "personality", "speech", "world", "avatar", "is_public"}
+        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if not updates:
+            return False
+        assignments = ", ".join(f"{col} = ?" for col in updates)
+        params = [*updates.values(), character_id, owner_id]
+        with self.conn:
+            cur = self.conn.execute(
+                f"UPDATE characters SET {assignments} WHERE id = ? AND owner_id = ?",
+                params,
+            )
+            return cur.rowcount > 0
 
     def set_character_thread(self, character_id, thread_id):
         self.cursor.execute(
@@ -199,6 +221,18 @@ class Database:
         if alarm_columns and "repeat_seconds" not in alarm_columns:
             self.cursor.execute("ALTER TABLE alarms ADD COLUMN repeat_seconds INTEGER DEFAULT 0")
             self.conn.commit()
+        self.cursor.execute("PRAGMA table_info(memories)")
+        memory_columns = [row[1] for row in self.cursor.fetchall()]
+        if memory_columns:
+            changed = False
+            if "category" not in memory_columns:
+                self.cursor.execute("ALTER TABLE memories ADD COLUMN category TEXT DEFAULT 'general'")
+                changed = True
+            if "created_at" not in memory_columns:
+                self.cursor.execute("ALTER TABLE memories ADD COLUMN created_at TEXT DEFAULT ''")
+                changed = True
+            if changed:
+                self.conn.commit()
 
     def set_selected_character(self, user_id, character_id):
         self.cursor.execute("INSERT INTO users(discord_id, selected_character) VALUES(?, ?) ON CONFLICT(discord_id) DO UPDATE SET selected_character = excluded.selected_character", (user_id, character_id))
@@ -208,6 +242,24 @@ class Database:
         self.cursor.execute("SELECT selected_character FROM users WHERE discord_id = ?", (user_id,))
         row = self.cursor.fetchone()
         return self.get_character(row["selected_character"]) if row and row["selected_character"] else None
+
+    def get_mood(self, user_id: int, character_id: int):
+        self.cursor.execute(
+            "SELECT mood, intensity, reason, updated_at FROM moods WHERE user_id = ? AND character_id = ?",
+            (user_id, character_id),
+        )
+        return self.cursor.fetchone()
+
+    def set_mood(self, user_id: int, character_id: int, mood: str, intensity: int, reason: str = "", updated_at: float | None = None):
+        ts = time.time() if updated_at is None else float(updated_at)
+        intensity = max(0, min(100, int(intensity)))
+        self.cursor.execute(
+            "INSERT INTO moods(user_id, character_id, mood, intensity, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, character_id) DO UPDATE SET mood = excluded.mood, intensity = excluded.intensity, "
+            "reason = excluded.reason, updated_at = excluded.updated_at",
+            (user_id, character_id, mood, intensity, reason[:200], ts),
+        )
+        self.conn.commit()
 
     def get_chat_trigger_enabled(self, guild_id: int) -> bool:
         return self.get_setting(f"chat_trigger_enabled:{guild_id}", "true") == "true"
@@ -282,24 +334,71 @@ class Database:
         )
         self.conn.commit()
 
-    def add_memory(self, user_id, character_id, memory):
-        self.cursor.execute("INSERT INTO memories(user_id, character_id, memory) VALUES (?, ?, ?)", (user_id, character_id, memory))
-        self.cursor.execute(
-            f"DELETE FROM memories WHERE user_id = ? AND character_id = ? AND id NOT IN "
-            f"(SELECT id FROM memories WHERE user_id = ? AND character_id = ? ORDER BY id DESC LIMIT {MAX_MEMORY_ITEMS})",
-            (user_id, character_id, user_id, character_id),
-        )
-        self.conn.commit()
+    def add_memory(self, user_id, character_id, memory, category="general"):
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO memories(user_id, character_id, memory, category, created_at) "
+                "VALUES (?, ?, ?, ?, datetime('now'))",
+                (user_id, character_id, memory, category),
+            )
+            row_id = cur.lastrowid
+            self.conn.execute(
+                f"DELETE FROM memories WHERE user_id = ? AND character_id = ? AND id NOT IN "
+                f"(SELECT id FROM memories WHERE user_id = ? AND character_id = ? ORDER BY id DESC LIMIT {MAX_MEMORY_ITEMS})",
+                (user_id, character_id, user_id, character_id),
+            )
+        return row_id
 
     def get_memories(self, user_id, character_id, limit=None):
         if limit is None: limit = MAX_MEMORY_ITEMS
         self.cursor.execute("SELECT memory FROM memories WHERE user_id = ? AND character_id = ? ORDER BY id DESC LIMIT ?", (user_id, character_id, limit))
         return self.cursor.fetchall()
 
+    def get_memories_detailed(self, user_id, character_id, limit=None):
+        if limit is None:
+            limit = MAX_MEMORY_ITEMS
+        self.cursor.execute(
+            "SELECT id, memory, category, created_at FROM memories WHERE user_id = ? AND character_id = ? ORDER BY id DESC LIMIT ?",
+            (user_id, character_id, limit),
+        )
+        return self.cursor.fetchall()
+
+    def delete_memory(self, user_id, character_id, memory_id: int) -> bool:
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM memories WHERE id = ? AND user_id = ? AND character_id = ?",
+                (memory_id, user_id, character_id),
+            )
+            return cur.rowcount > 0
+
+    def clear_memories(self, user_id, character_id) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM memories WHERE user_id = ? AND character_id = ?",
+                (user_id, character_id),
+            )
+            return cur.rowcount
+
     def clear_conversation(self, user_id, character_id):
         self.cursor.execute("DELETE FROM conversations WHERE user_id = ? AND character_id = ?", (user_id, character_id))
         self.cursor.execute("DELETE FROM summaries WHERE user_id = ? AND character_id = ?", (user_id, character_id))
         self.conn.commit()
+
+    def close_thread_connection(self):
+        cursor = getattr(self._local, "cursor", None)
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+            self._local.cursor = None
+        connection = getattr(self._local, "connection", None)
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+            self._local.connection = None
 
 
 db = Database()

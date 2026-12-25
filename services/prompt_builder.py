@@ -2,6 +2,7 @@ from config import MAX_HISTORY_MESSAGES, PROMPT_HISTORY_LIMIT, MAX_USER_INPUT_CH
 from database.database import db
 from services.affection import AffectionService
 from services.memory import get_memories
+from services.mood import MoodService
 
 import os
 from datetime import datetime, timezone, timedelta
@@ -31,6 +32,7 @@ def build_prompt(user_id: int, character, message: str, search_context: str | No
     history = db.get_conversation(user_id, character['id'], max(PROMPT_HISTORY_LIMIT, 50))
     summary = db.get_summary(user_id, character['id'])
     affection = AffectionService.get(user_id, character['id'])
+    mood_state = MoodService.get(user_id, character['id'])
 
     kst = timezone(timedelta(hours=9))
     current_time_str = datetime.now(kst).strftime("%Y년 %m월 %d일 %H시 %M분 (KST)")
@@ -69,6 +71,7 @@ def build_prompt(user_id: int, character, message: str, search_context: str | No
     memory_text = "\n".join(f"- {item[:200]}" for item in memories[:25]) or "없음"
     summary_text = (summary or "")[:3000] or "없음"
     affection_tone = AffectionService.get_level(affection)
+    mood_line = f"{mood_state['label']} ({mood_state['intensity']}/100 — {mood_state['guidance']})"
 
     char_name = sanitize_character_field(character.get('name', '플레타'), '플레타')
     char_desc = sanitize_character_field(character.get('description', ''), '없음')
@@ -98,6 +101,7 @@ Personality: {char_personality}
 Speaking style: {char_speech}
 World: {char_world}
 Affection: {affection}/100 ({affection_tone})
+Mood: {mood_line}
 Time: {current_time_str}
 
 [How to be a great companion]

@@ -96,24 +96,31 @@ async def load_cogs():
 
 
 async def main():
-    async with bot:
-        await load_cogs()
+    from database.database import db
+    from services.ai_service import close_http_client
 
-        token = os.getenv("DISCORD_BOT_TOKEN")
+    try:
+        async with bot:
+            await load_cogs()
 
-        if not token:
-            raise RuntimeError("DISCORD_BOT_TOKEN not found.")
+            token = os.getenv("DISCORD_BOT_TOKEN")
 
-        # 호스팅 환경의 재시작/종료 신호(SIGTERM, Ctrl+C)에 깔끔하게 대응
-        try:
-            loop = asyncio.get_running_loop()
-            for _sig in (signal.SIGINT, signal.SIGTERM):
-                loop.add_signal_handler(_sig, lambda: asyncio.ensure_future(bot.close()))
-        except NotImplementedError:
-            # Windows에서는 add_signal_handler 미지원 (KeyboardInterrupt가 별도 처리됨)
-            pass
+            if not token:
+                raise RuntimeError("DISCORD_BOT_TOKEN not found.")
 
-        await bot.start(token)
+            # 호스팅 환경의 재시작/종료 신호(SIGTERM, Ctrl+C)에 깔끔하게 대응
+            try:
+                loop = asyncio.get_running_loop()
+                for _sig in (signal.SIGINT, signal.SIGTERM):
+                    loop.add_signal_handler(_sig, lambda: asyncio.ensure_future(bot.close()))
+            except NotImplementedError:
+                # Windows에서는 add_signal_handler 미지원 (KeyboardInterrupt가 별도 처리됨)
+                pass
+
+            await bot.start(token)
+    finally:
+        close_http_client()
+        db.close_thread_connection()
 
     if getattr(bot, "_restart_requested", False):
         os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])

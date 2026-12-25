@@ -7,7 +7,19 @@ def get_memories(user_id: int, character_id: int) -> list[str]:
     return [row["memory"] for row in db.get_memories(user_id, character_id, MAX_MEMORY_ITEMS)]
 
 
-def save_memory(user_id: int, character_id: int, text: str) -> bool:
+def get_memories_detailed(user_id: int, character_id: int, limit: int | None = None) -> list[dict]:
+    return [dict(row) for row in db.get_memories_detailed(user_id, character_id, limit)]
+
+
+def delete_memory(user_id: int, character_id: int, memory_id: int) -> bool:
+    return db.delete_memory(user_id, character_id, memory_id)
+
+
+def clear_memories(user_id: int, character_id: int) -> int:
+    return db.clear_memories(user_id, character_id)
+
+
+def save_memory(user_id: int, character_id: int, text: str, category: str = "explicit") -> bool:
     cleaned = _cleaned(text)[:500]
     if not cleaned:
         return False
@@ -15,7 +27,7 @@ def save_memory(user_id: int, character_id: int, text: str) -> bool:
     for row in db.get_memories(user_id, character_id, 200):
         if _normalized(row["memory"]) == cleaned_key:
             return False
-    db.add_memory(user_id, character_id, cleaned)
+    db.add_memory(user_id, character_id, cleaned, category=category)
     return True
 
 
@@ -36,6 +48,12 @@ MEMORY_RULES = (
         "내 생각엔", "내가 생각하기엔", "나 사실", "나 요즘", "나 오늘",
     )),
 )
+
+_PRIORITY_CATEGORY = {
+    1: "explicit",
+    2: "profile",
+    3: "preference",
+}
 
 # 문장/절 시작 위치의 1인칭 주어 '전 ' ("10분 전 ", "그 전 " 오탐 방지)
 _FIRST_PERSON_JEON = re.compile(r"(?:^|[,.!?]\s*)전\s+(?!(?:에|에는|부터|까지)\b)")
@@ -99,4 +117,4 @@ def remember_message(user_id: int, character_id: int, text: str) -> None:
         if _normalized(row["memory"]) == cleaned_key:
             return
 
-    db.add_memory(user_id, character_id, cleaned)
+    db.add_memory(user_id, character_id, cleaned, category=_PRIORITY_CATEGORY.get(matched_priority, "general"))
