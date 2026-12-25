@@ -38,7 +38,15 @@ from services.memory import remember_message, save_memory
 from services.mood import MoodService
 from services.prompt_builder import build_prompt
 from services.summarizer import extract_memory
-from services.web_search import has_explicit_search_cue, needs_search, search_web
+from services.web_search import (
+    contextualize_search_query,
+    extract_webpage_urls,
+    fetch_webpage_contexts,
+    has_explicit_search_cue,
+    looks_like_search_followup,
+    needs_search,
+    search_web,
+)
 from services.youtube_service import (
     extract_youtube_urls,
     fetch_youtube_contexts,
@@ -614,13 +622,15 @@ def _ai_affection_delta(user_id: int, character, user_message: str) -> int | Non
 def _format_response_with_sources(response: str, sources: list[tuple[str, str]], limit: int = 1900) -> str:
     """답변 아래에 출처 링크를 붙입니다. 디스코드 글자 수(1900자)를 넘으면 답변 쪽을 줄여서 링크는 살립니다."""
     lines = []
+    seen_urls: set[str] = set()
     # 번호는 검색 자료의 [1], [2]와 똑같이 맞춥니다. 그래야 답변 속 [1]을 보고 어느 링크인지 바로 압니다.
     for index, (title, url) in enumerate(sources, start=1):
-        if len(url) > 280:
+        if not url or url in seen_urls or len(url) > 550:
             continue
+        seen_urls.add(url)
         label = " ".join(title.split())[:45]
         candidate = f"[{index}] [{label}]({url})"
-        if sum(len(line) + 1 for line in lines) + len(candidate) > 520:
+        if sum(len(line) + 1 for line in lines) + len(candidate) > 680:
             break
         lines.append(candidate)
     suffix = ("\n\n🔎 참고 자료:\n" + "\n".join(lines)) if lines else ""
@@ -638,6 +648,7 @@ async def generate_response(
     message: str,
     image_urls: list[str] | None = None,
     youtube_urls: list[str] | None = None,
+    webpage_urls: list[str] | None = None,
 ) -> tuple[str, dict]:
     del guild_id
     character = db.get_selected_character(user_id)
@@ -666,17 +677,20 @@ async def generate_response(
     # ── 유튜브 영상 조회: 현재 메시지·답장·최근 후속 질문에서 유튜브 링크 감지 ──
     effective_image_urls = list(image_urls or [])
     yt_urls = list(dict.fromkeys(list(youtube_urls or []) + extract_youtube_urls(original_message)))[:2]
+    recent_rows: list | None = None
     if not yt_urls and looks_like_video_followup(original_message):
         try:
-            recent_rows = db.get_conversation(user_id, character["id"], 6) or []
-            for row in reversed(recent_rows):
-                row_role = row.get("role") if isinstance(row, dict) else row["role"]
-                if row_role == "user":
-                    content_val = row.get("content") if isinstance(row, dict) else row["content"]
-                    found_in_hist = extract_youtube_urls(content_val or "")
-                    if found_in_hist:
-                        yt_urls = found_in_hist
-                        break
+            fetched = db.get_conversation(user_id, character["id"], 6)
+            if isinstance(fetched, (list, tuple)):
+                recent_rows = list(fetched)
+                for row in reversed(recent_rows):
+                    row_role = row.get("role") if isinstance(row, dict) else row["role"]
+                    if row_role == "user":
+                        content_val = row.get("content") if isinstance(row, dict) else row["content"]
+                        found_in_hist = extract_youtube_urls(content_val or "")
+                        if found_in_hist:
+                            yt_urls = found_in_hist
+                            break
         except Exception:
             pass
 
@@ -691,22 +705,56 @@ async def generate_response(
             if img_url not in effective_image_urls:
                 effective_image_urls.append(img_url)
 
-    # ── 정확도 처리 1단계: 사실 질문인지 보고, 필요하면 검색해서 근거를 가져옵니다. ──
-    # 유튜브 영상 질문은 영상 자체 자막/설명을 우선 참고하고, 명시적 웹 검색 요청일 때만 검색합니다.
-    sources = []
+    # ── 일반 웹페이지 링크 본문 읽기 (유튜브 제외 공개 기사/문서/위키 등) ──
+    page_urls = list(dict.fromkeys(list(webpage_urls or []) + extract_webpage_urls(original_message)))[:2]
+    webpage_context: str | None = None
+    webpage_sources: list[tuple[str, str]] = []
+    if page_urls:
+        webpage_context, webpage_sources = await asyncio.to_thread(fetch_webpage_contexts, page_urls)
+        if not webpage_context:
+            webpage_context = (
+                f"[웹 페이지 읽기 불가] 대상 주소({page_urls[0]})의 본문을 가져오지 못했습니다. "
+                "내용을 추측하거나 지어내지 말고, 해당 링크를 직접 읽을 수 없었다고 솔직하게 안내해 주세요."
+            )
+
+    # ── 정확도 처리 1단계: 사실 질문/실시간 정보인지 보고, 필요하면 검색해서 근거를 가져옵니다. ──
+    # 유튜브/웹페이지 링크 질문은 해당 링크 본문을 우선 참고하고, 명시적 웹 검색 요청일 때만 추가 검색합니다.
+    sources: list[tuple[str, str]] = []
     search_context = None
     search_attempted = bool(
         AUTO_WEB_SEARCH
         and needs_search(original_message)
-        and (not youtube_context or has_explicit_search_cue(original_message))
+        and ((not youtube_context and not webpage_context) or has_explicit_search_cue(original_message))
     )
     if search_attempted:
-        search_result = await asyncio.to_thread(search_web, original_message)
+        search_query = original_message
+        if looks_like_search_followup(original_message):
+            if recent_rows is None:
+                try:
+                    fetched = db.get_conversation(user_id, character["id"], 6)
+                    if isinstance(fetched, (list, tuple)):
+                        recent_rows = list(fetched)
+                except Exception:
+                    recent_rows = []
+            search_query = contextualize_search_query(original_message, recent_rows)
+        search_result = await asyncio.to_thread(search_web, search_query)
         if search_result:
             search_context, sources = search_result
 
-    # ── 2단계: 사실 질문은 온도를 낮춰서 AI가 말을 지어낼 여지를 줄입니다. 잡담은 원래 온도 그대로입니다. ──
-    temperature = _FACT_TEMPERATURE if (search_attempted or youtube_context) else min(RESPONSE_TEMPERATURE, _CHAT_TEMPERATURE_CAP)
+    # 웹 검색 출처와 직접 읽은 웹페이지 출처를 중복 없이 병합합니다.
+    combined_sources = list(sources)
+    seen_source_urls = {url for _t, url in combined_sources}
+    for title, url in webpage_sources:
+        if url not in seen_source_urls:
+            combined_sources.append((title, url))
+            seen_source_urls.add(url)
+
+    # ── 2단계: 사실 질문·링크 요약은 온도를 낮춰서 AI가 말을 지어낼 여지를 줄입니다. 잡담은 원래 온도 그대로입니다. ──
+    temperature = (
+        _FACT_TEMPERATURE
+        if (search_attempted or youtube_context or webpage_context)
+        else min(RESPONSE_TEMPERATURE, _CHAT_TEMPERATURE_CAP)
+    )
 
     # --- 호감도 평가: AI 감정 분석을 본 응답 생성과 병렬 실행 (응답 지연 없음) ---
     can_evaluate = AffectionService.check_cooldown(user_id, character["id"])
@@ -714,7 +762,11 @@ async def generate_response(
     use_ai_eval = can_evaluate and random.random() < 0.25
 
     eval_coro = asyncio.to_thread(_ai_affection_delta, user_id, character, original_message) if use_ai_eval else None
-    prompt_kwargs = {"youtube_context": youtube_context} if youtube_context else {}
+    prompt_kwargs: dict[str, object] = {}
+    if youtube_context:
+        prompt_kwargs["youtube_context"] = youtube_context
+    if webpage_context:
+        prompt_kwargs["webpage_context"] = webpage_context
     prompt_messages = await asyncio.to_thread(
         build_prompt,
         user_id,
@@ -738,10 +790,10 @@ async def generate_response(
         response = await gen_coro
         ai_delta = None
 
-    # ── 3단계: 답변 속 숫자를 검색 자료와 대조해서, 근거 없는 게 있으면 한 번 고쳐 씁니다. ──
-    # 안내 문구(accuracy_note)는 디스코드에만 보여 주고 대화 기록엔 저장하지 않습니다.
-    # 기록에 남기면 AI가 다음 답변에서 그 문구를 따라 쓰기 때문입니다.
-    verify_kwargs = {"extra_evidence": youtube_context} if youtube_context else {}
+    # ── 3단계: 답변 속 숫자를 검색 자료·영상·웹페이지와 대조해서, 근거 없는 게 있으면 한 번 고쳐 씁니다. ──
+    extra_parts = [part for part in (youtube_context, webpage_context) if part]
+    extra_evidence = "\n\n".join(extra_parts)
+    verify_kwargs = {"extra_evidence": extra_evidence} if extra_evidence else {}
     response, accuracy_note = await asyncio.to_thread(
         _verify_answer, response, search_context, original_message, search_attempted, **verify_kwargs
     )
@@ -769,10 +821,12 @@ async def generate_response(
     )
 
     shown = f"{response}\n\n{accuracy_note}" if accuracy_note else response
-    full_response = _format_response_with_sources(shown, sources)
+    full_response = _format_response_with_sources(shown, combined_sources)
     saved_user_message = original_message
     if yt_urls and yt_urls[0] not in original_message and not extract_youtube_urls(original_message):
-        saved_user_message = f"{original_message}\n[참조 유튜브: {yt_urls[0]}]"
+        saved_user_message = f"{saved_user_message}\n[참조 유튜브: {yt_urls[0]}]"
+    if page_urls and page_urls[0] not in original_message and not extract_webpage_urls(original_message):
+        saved_user_message = f"{saved_user_message}\n[참조 링크: {page_urls[0]}]"
     db.add_conversation(user_id, character["id"], "user", saved_user_message)
     # 레벨 알림/검색 링크가 히스토리에 저장되면 AI가 자기 말로 착각하므로 순수 응답만 저장
     db.add_conversation(user_id, character["id"], "assistant", response)

@@ -98,6 +98,7 @@ async def load_cogs():
 async def main():
     from database.database import db
     from services.ai_service import close_http_client
+    from services.web_search import close_search_http_client
 
     try:
         async with bot:
@@ -120,6 +121,7 @@ async def main():
             await bot.start(token)
     finally:
         close_http_client()
+        close_search_http_client()
         db.close_thread_connection()
 
     if getattr(bot, "_restart_requested", False):

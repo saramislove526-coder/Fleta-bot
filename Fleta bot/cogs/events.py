@@ -28,6 +28,7 @@ from services.intents import (
 )
 from cogs.alarms import describe_alarm
 from services.gif_service import extract_gif_query, search_gif
+from services.web_search import extract_webpage_urls_from_message
 from services.youtube_service import extract_youtube_urls_from_message
 from ui.status_card import build_affection_card
 from utils.helpers import check_prompt_safety, filter_spam_response, get_safe_refusal, sanitize_mentions
@@ -274,9 +275,12 @@ class Events(commands.Cog):
         # 컨텍스트 제한: 유저 입력 길이 상한 적용
         prompt = prompt[:MAX_USER_INPUT_CHARS]
 
-        # 답장 대상 메시지 및 현재 메시지에서 유튜브 링크 추출 (원본 자르기 전에 추출)
+        # 답장 대상 메시지 및 현재 메시지에서 유튜브/웹페이지 링크 추출 (원본 자르기 전에 추출)
         youtube_urls = list(dict.fromkeys(
             extract_youtube_urls_from_message(message) + extract_youtube_urls_from_message(referenced_msg)
+        ))[:2]
+        webpage_urls = list(dict.fromkeys(
+            extract_webpage_urls_from_message(message) + extract_webpage_urls_from_message(referenced_msg)
         ))[:2]
 
         # 답장 대상 메시지 내용을 컨텍스트로 제공
@@ -332,7 +336,11 @@ class Events(commands.Cog):
         self.user_cooldowns[message.author.id] = now
         try:
             async with message.channel.typing():
-                gen_kwargs = {"youtube_urls": youtube_urls} if youtube_urls else {}
+                gen_kwargs = {}
+                if youtube_urls:
+                    gen_kwargs["youtube_urls"] = youtube_urls
+                if webpage_urls:
+                    gen_kwargs["webpage_urls"] = webpage_urls
                 gen_coro = generate_response(
                     message.author.id,
                     message.guild.id if message.guild else None,

@@ -2,6 +2,19 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [Enhanced Search & Webpage Reader] - 2026-12-25
+
+### Added & Improved
+- **무료 다중 검색 엔진 폴백 및 특화 실시간 검색** (`services/web_search.py`):
+  - `TAVILY_API_KEY`가 없거나 한도 초과/오류 시에도 무료 내장 엔진으로 동작하도록 강화했습니다 (`Open-Meteo` 실시간 날씨·3일 예보, `open.er-api.com` 실시간 환율·금액 환산, `Google 뉴스 KR RSS`, `한국어·영어 위키백과`, `DuckDuckGo Instant Answer`, 선택형 `Naver 검색 API`).
+  - `TAVILY_API_KEY` 쉼표 다중 키 순환 및 뉴스 질의 시 `topic="news"`·발행일 표시를 지원합니다.
+- **문맥·답장 연동 검색 및 공개 웹페이지 본문 읽기** (`services/web_search.py`, `cogs/events.py`, `services/ai_service.py`, `services/prompt_builder.py`, `services/grounding.py`):
+  - 다른 사람/봇 메시지에 답장해 `"이거 검색해줘"`라고 하거나 후속 질문(`"그거 뉴스 더 찾아봐"`)을 하면 원문·대화 맥락에서 검색어를 복원합니다.
+  - 유튜브 외 일반 뉴스·블로그·문서 링크 공유/답장 시 SSRF 검증(공인 IP + DNS 확인 + 안전한 리다이렉트 추적) 후 본문을 읽어 요약·질의응답에 반영합니다.
+  - 긴 뉴스 출처 URL이 잘리지 않도록 링크 길이 상한을 확장하고, 온도(`°C`)·통화(`엔`, `유로`, `위안`) 단위를 `grounding.py` 검증에 추가했습니다.
+- **`/search` 슬래시 명령어 및 도움말 업데이트** (`cogs/utility.py`, `cogs/help.py`):
+  - 실시간 웹·뉴스·위키·날씨·환율 검색 및 선택적 AI 요약을 제공하는 `/search` 명령어를 추가했습니다.
+
 ## [YouTube Video Support] - 2026-12-25
 
 ### Added
