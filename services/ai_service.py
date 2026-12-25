@@ -56,12 +56,34 @@ from services.youtube_service import (
     looks_like_video_followup,
 )
 from utils.helpers import check_prompt_safety, get_safe_refusal, sanitize_mentions
+from services.media import images_note, load_images
 
 
 import logging
 import time
 
 log = logging.getLogger(__name__)
+
+# 이미지가 있을 때 우선 시도할 프로바이더 (텍스트 전용 모델은 뒤로 밀거나 제외)
+_VISION_PROVIDER_ORDER = ("nvidia", "gemini", "openai", "huggingface")
+
+
+def _model_supports_vision(provider: str, model: str) -> bool:
+    name = (model or "").lower()
+    if provider == "nvidia":
+        return "vision" in name
+    if provider in ("gemini", "huggingface"):
+        return True
+    if provider == "openai":
+        return any(key in name for key in ("4o", "gpt-5", "vision"))
+    return False
+
+
+def _provider_has_vision_model(provider: str) -> bool:
+    if provider == "huggingface":
+        # HF는 이미지일 때 전용 vision 모델을 사용한다.
+        return bool(os.getenv("HF_TOKEN") and HUGGINGFACE_VISION_MODEL)
+    return any(_model_supports_vision(provider, model) for model in _PROVIDER_MODELS.get(provider, []))
 
 # ──────────────────────────────────────────────
 # AI 호출 담당 파일입니다.
@@ -137,6 +159,10 @@ _NO_EVIDENCE_NOTE = "※ 실시간 자료를 확인하지 못하고 답한 거�
 
 class AIServiceError(RuntimeError):
     pass
+
+
+class VisionUnsupportedError(AIServiceError):
+    """이미지 입력을 실제로 이해할 수 있는 프로바이더/모델이 없을 때."""
 
 
 class AIRateLimitError(AIServiceError):
@@ -398,8 +424,24 @@ def _request_generation(
             log.warning("모든 AI 프로바이더가 쿨다운 중입니다. 가장 먼저 해제될 프로바이더를 사용합니다.")
             available = sorted(configured, key=_cooldown_of)
 
-        # 2. 지정된 AI_PROVIDER가 가용 상태라면 최우선 사용, 그 외는 라운드로빈 정렬
-        if AI_PROVIDER in available:
+        # 2. 이미지가 있으면 비전 지원 프로바이더를 먼저 시도한다.
+        #    (AI_PROVIDER가 텍스트 전용이면 그 뒤로 밀어서, 이미지 URL을 텍스트로
+        #     끼워 넣고 "이해했다"고 답하는 상황을 막는다)
+        if image_urls:
+            vision = [p for p in _VISION_PROVIDER_ORDER if p in available and _provider_has_vision_model(p)]
+            if not vision:
+                raise VisionUnsupportedError(
+                    "현재 이미지 분석을 지원하는 AI 프로바이더/모델과 API 키가 없습니다. "
+                    "NVIDIA(vision 모델), Gemini, OpenAI(4o/gpt-5), Hugging Face(vision 모델) 중 하나의 키를 설정해 주세요."
+                )
+            others = [p for p in available if p not in vision]
+            preferred = AI_PROVIDER if AI_PROVIDER in vision else None
+            if preferred:
+                ordered_providers = [preferred] + [p for p in vision if p != preferred] + others
+            else:
+                ordered_providers = vision + others
+        # 2-1. 지정된 AI_PROVIDER가 가용 상태라면 최우선 사용, 그 외는 라운드로빈 정렬
+        elif AI_PROVIDER in available:
             others = [p for p in available if p != AI_PROVIDER]
             start_idx = _provider_rr_index % len(others) if others else 0
             ordered_providers = [AI_PROVIDER] + others[start_idx:] + others[:start_idx]
@@ -486,6 +528,54 @@ def _request_generation(
             continue
 
     raise AIServiceError("모든 AI 프로바이더 접속에 실패했습니다: " + " | ".join(errors))
+
+
+_DESCRIBE_SYSTEM = (
+    "You are a careful image describer for a Korean Discord companion. "
+    "Describe only what is visibly present in the attached image(s). "
+    "Do not infer a person's identity, age, gender, health, location, or other sensitive personal information. "
+    "If there is text in the image, transcribe it only when the user asks. "
+    "Answer in Korean, concisely. If something is not visible, say it cannot be confirmed from the image."
+)
+
+_AVATAR_DESCRIBE_SYSTEM = (
+    "You are describing a Discord profile picture for a Korean user. "
+    "Describe only the visible visual elements (colors, shapes, objects, characters, settings). "
+    "Do not infer or claim the person's real identity, age, location, or sensitive personal information. "
+    "Answer in Korean, concisely."
+)
+
+
+def describe_images(
+    image_urls: list[str],
+    question: str | None = None,
+    max_images: int = 3,
+    *,
+    avatar: bool = False,
+) -> str:
+    """실제 이미지 바이트를 비전 모델에 보내 설명을 받는다. URL만 텍스트에 넣는 방식이 아니다."""
+    loaded, failures = load_images(image_urls, limit=max_images)
+    if not loaded:
+        detail = images_note(failures)
+        hint = "이미지 분석을 지원하는 AI 프로바이더/모델과 API 키가 없습니다."
+        raise VisionUnsupportedError(f"{detail} {hint}" if detail else hint)
+    content: list[dict] = [{"type": "text", "text": question or ("이 프로필 이미지에서 보이는 시각적 요소를 설명해줘." if avatar else "이 이미지에 보이는 내용을 사실적으로 설명해줘.")}]
+    content.extend({"type": "image_url", "image_url": {"url": img.data_url}} for img in loaded)
+    messages = [
+        {"role": "system", "content": _AVATAR_DESCRIBE_SYSTEM if avatar else _DESCRIBE_SYSTEM},
+        {"role": "user", "content": content},
+    ]
+    try:
+        return _request_generation(
+            messages,
+            [img.data_url for img in loaded],
+            max_tokens=450,
+            temperature=0.2,
+        )
+    except VisionUnsupportedError:
+        raise
+    except Exception as err:
+        raise AIServiceError(f"이미지 분석 중 오류가 발생했습니다: {err}") from err
 
 
 _ORIGINAL_REQUEST_GENERATION = _request_generation
@@ -690,8 +780,23 @@ async def generate_response(
     # 장기 대화는 자동 요약하여 컨텍스트 창을 유지 (임계치 미만이면 즉시 반환)
     await asyncio.to_thread(_summarize_conversation, user_id, character["id"])
 
+    # ── 이미지: Discord/CDN에서 안전하게 내려받아 데이터 URL로 만든 뒤 비전 모델에 전달 ──
+    #    텍스트 전용 모델에 URL만 넣으면 "이미지 이해"로 오인할 수 있으므로 여기서 걸러낸다.
+    image_data_urls: list[str] = []
+    image_note = ""
+    if image_urls:
+        loaded, failures = await asyncio.to_thread(load_images, image_urls, 3)
+        image_note = images_note(failures)
+        image_data_urls = [img.data_url for img in loaded]
+        if not image_data_urls:
+            detail = images_note(failures)
+            hint = "이미지 분석 지원 프로바이더/모델이 없습니다."
+            raise VisionUnsupportedError(
+                f"첨부 이미지를 읽을 수 없습니다. {detail} {hint}" if detail else f"첨부 이미지를 읽을 수 없습니다. {hint}"
+            )
+
     # ── 유튜브 영상 조회: 현재 메시지·답장·최근 후속 질문에서 유튜브 링크 감지 ──
-    effective_image_urls = list(image_urls or [])
+    effective_image_urls = list(image_data_urls)
     yt_urls = list(dict.fromkeys(list(youtube_urls or []) + extract_youtube_urls(original_message)))[:2]
     recent_rows: list | None = None
     if not yt_urls and looks_like_video_followup(original_message):
@@ -715,11 +820,10 @@ async def generate_response(
         youtube_context, yt_images = await asyncio.to_thread(
             fetch_youtube_contexts, yt_urls, original_message, len(effective_image_urls)
         )
-        for img_url in yt_images:
-            if len(effective_image_urls) >= 3:
-                break
-            if img_url not in effective_image_urls:
-                effective_image_urls.append(img_url)
+        if yt_images and len(effective_image_urls) < 3:
+            extra_images, yt_failures = await asyncio.to_thread(load_images, yt_images, 3 - len(effective_image_urls))
+            image_note = " ".join(part for part in (image_note, images_note(yt_failures)) if part)
+            effective_image_urls.extend(img.data_url for img in extra_images)
 
     # ── 일반 웹페이지 링크 본문 읽기 (유튜브 제외 공개 기사/문서/위키 등) ──
     page_urls = list(dict.fromkeys(list(webpage_urls or []) + extract_webpage_urls(original_message)))[:2]
@@ -851,6 +955,8 @@ async def generate_response(
     )
 
     shown = f"{response}\n\n{accuracy_note}" if accuracy_note else response
+    if image_note:
+        shown = f"{shown}\n\n{image_note}"
     full_response = _format_response_with_sources(shown, combined_sources)
     saved_user_message = original_message
     if yt_urls and yt_urls[0] not in original_message and not extract_youtube_urls(original_message):

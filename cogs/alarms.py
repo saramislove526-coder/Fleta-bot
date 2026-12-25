@@ -124,6 +124,55 @@ class Alarms(commands.Cog):
             ephemeral=True,
         )
 
+    @alarm.command(name="update", description="예약된 알람의 시간/메모/반복을 수정합니다.")
+    @app_commands.describe(
+        alarm_id="알람 번호 (/alarm list에서 확인)",
+        minutes="새 시각 (분 단위, 생략 시 유지)",
+        note="새 메모 (생략 시 유지)",
+        repeat="새 반복 주기",
+    )
+    @app_commands.choices(repeat=[
+        app_commands.Choice(name="반복 없음 (1회)", value="none"),
+        app_commands.Choice(name="매일 반복", value="daily"),
+        app_commands.Choice(name="매주 반복", value="weekly"),
+    ])
+    async def alarm_update(
+        self,
+        interaction: discord.Interaction,
+        alarm_id: int,
+        minutes: app_commands.Range[int, 1, 10080] | None = None,
+        note: str | None = None,
+        repeat: str = "none",
+    ):
+        from services.intents import format_delay
+
+        row = db.get_alarm(alarm_id, interaction.user.id)
+        if row is None:
+            await interaction.response.send_message(
+                "❌ 해당 번호의 내 알람을 찾을 수 없습니다. `/alarm list`로 확인해 주세요.", ephemeral=True
+            )
+            return
+        new_fire = time.time() + int(minutes) * 60 if minutes is not None else row["fire_at"]
+        if new_fire <= time.time():
+            await interaction.response.send_message("❌ 새 시각은 현재 이후여야 합니다.", ephemeral=True)
+            return
+        if note is not None:
+            clean_note = sanitize_mentions(" ".join((note or "알람").split())[:100]) or "알람"
+        else:
+            clean_note = row["note"]
+        repeat_seconds = {"daily": 86400, "weekly": 604800}.get(repeat, 0)
+        if not db.update_alarm(alarm_id, interaction.user.id, new_fire, clean_note, repeat_seconds):
+            await interaction.response.send_message(
+                "❌ 알람을 수정하지 못했습니다. (이미 지났거나 저장 오류가 있습니다)", ephemeral=True
+            )
+            return
+        repeat_tag = f" ({repeat_label(repeat_seconds)} 반복)" if repeat_seconds else ""
+        await interaction.response.send_message(
+            f"✅ 알람 `#{alarm_id}` 수정 완료! **{format_delay(int(minutes)) if minutes is not None else _format_remaining(row['fire_at'], time.time())}** 뒤로"
+            f" \"{clean_note}\"(으)로 알려줍니다.{repeat_tag}",
+            ephemeral=True,
+        )
+
     @alarm.command(name="cancel", description="예약된 알람을 취소합니다. (번호 생략 시 이 채널 알람 전체 취소)")
     @app_commands.describe(alarm_id="취소할 알람 번호 (비워두면 이 채널의 모든 알람 취소)")
     async def alarm_cancel(self, interaction: discord.Interaction, alarm_id: int | None = None):

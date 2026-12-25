@@ -226,6 +226,27 @@ class WebpageReaderAndGroundingTests(unittest.TestCase):
         ):
             self.assertIsNone(web_search._is_safe_public_host("https://rebind.example.com/secret"))
 
+        class _Resp:
+            def __init__(self):
+                self.status_code = 200
+                self.is_success = True
+                self.is_redirect = False
+                self.headers = {"content-type": "text/html; charset=utf-8"}
+                self.encoding = "utf-8"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_bytes(self):
+                yield html_page
+
+        class _Client:
+            def stream(self, method, url, **kwargs):
+                return _Resp()
+
         html_page = (
             "<html><head><title>새 기사 제목</title>"
             '<meta name="description" content="핵심 요약입니다.">'
@@ -234,14 +255,12 @@ class WebpageReaderAndGroundingTests(unittest.TestCase):
             "<article><p>본문 첫 번째 문단 내용이 여기에 충분히 길게 들어갑니다.</p></article>"
             "</body></html>"
         ).encode("utf-8")
-        page_resp = MagicMock(status_code=200, is_success=True, headers={"content-type": "text/html; charset=utf-8"}, content=html_page, encoding="utf-8")
         with patch.object(
             web_search.socket,
             "getaddrinfo",
             return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
-        ), patch.object(web_search.httpx, "get", return_value=page_resp):
+        ), patch.object(web_search, "_get_http_client", lambda: _Client()):
             ctx, sources = web_search.fetch_webpage_contexts(["https://example.org/news"])
-
         self.assertIsNotNone(ctx)
         self.assertIn("새 기사 제목", ctx)
         self.assertIn("본문 첫 번째 문단", ctx)

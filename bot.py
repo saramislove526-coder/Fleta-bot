@@ -84,6 +84,9 @@ COGS = (
     "cogs.alarms",
     "cogs.help",
     "cogs.utility",
+    "cogs.information",
+    "cogs.moderation",
+    "cogs.hosting",
 )
 
 async def load_cogs():

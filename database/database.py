@@ -75,6 +75,35 @@ class Database:
         CREATE INDEX IF NOT EXISTS idx_conversations_user_char ON conversations(user_id, character_id, id);
         CREATE INDEX IF NOT EXISTS idx_memories_user_char ON memories(user_id, character_id, id);
         CREATE INDEX IF NOT EXISTS idx_alarms_fire_at ON alarms(fire_at);
+        CREATE TABLE IF NOT EXISTS moderation_actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            reason TEXT DEFAULT '',
+            moderator_id INTEGER NOT NULL,
+            rule_code TEXT DEFAULT '',
+            evidence TEXT DEFAULT '',
+            status TEXT DEFAULT 'applied',
+            created_at TEXT DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE TABLE IF NOT EXISTS moderation_reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            message_id INTEGER,
+            channel_id INTEGER,
+            rule_code TEXT DEFAULT '',
+            severity TEXT DEFAULT 'medium',
+            excerpt TEXT DEFAULT '',
+            moderator_id INTEGER,
+            status TEXT DEFAULT 'open',
+            note TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now', 'localtime')),
+            resolved_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_mod_actions_guild ON moderation_actions(guild_id, id);
+        CREATE INDEX IF NOT EXISTS idx_mod_reviews_open ON moderation_reviews(guild_id, status, id);
         """)
         self.conn.commit()
 
@@ -130,6 +159,46 @@ class Database:
             self.cursor.executemany("DELETE FROM alarms WHERE id = ?", [(i,) for i in ids])
             self.conn.commit()
         return len(ids)
+
+    def get_alarm(self, alarm_id: int, user_id: int | None = None):
+        if user_id is None:
+            self.cursor.execute("SELECT * FROM alarms WHERE id = ?", (alarm_id,))
+        else:
+            self.cursor.execute("SELECT * FROM alarms WHERE id = ? AND user_id = ?", (alarm_id, user_id))
+        return self.cursor.fetchone()
+
+    def update_alarm(
+        self,
+        alarm_id: int,
+        user_id: int,
+        fire_at: float | None = None,
+        note: str | None = None,
+        repeat_seconds: int | None = None,
+    ) -> bool:
+        row = self.get_alarm(alarm_id, user_id)
+        if row is None:
+            return False
+        if fire_at is not None and fire_at <= time.time():
+            return False
+        sets, params = [], []
+        if fire_at is not None:
+            sets.append("fire_at = ?")
+            params.append(float(fire_at))
+        if note is not None:
+            sets.append("note = ?")
+            params.append((note or "")[:200])
+        if repeat_seconds is not None:
+            sets.append("repeat_seconds = ?")
+            params.append(int(repeat_seconds))
+        if not sets:
+            return False
+        params.extend([alarm_id, user_id])
+        with self.conn:
+            cur = self.conn.execute(
+                f"UPDATE alarms SET {', '.join(sets)} WHERE id = ? AND user_id = ?",
+                params,
+            )
+            return cur.rowcount > 0
 
     def cancel_alarm_by_id(self, user_id: int, alarm_id: int) -> bool:
         with self.conn:
@@ -217,6 +286,72 @@ class Database:
     def update_character_avatar(self, character_id: int, avatar_url: str):
         self.cursor.execute("UPDATE characters SET avatar = ? WHERE id = ?", (avatar_url, character_id))
         self.conn.commit()
+
+    # --- 제재 / 검토 기록 ---
+    def record_moderation_action(
+        self,
+        guild_id: int,
+        user_id: int,
+        action: str,
+        reason: str = "",
+        moderator_id: int = 0,
+        rule_code: str = "",
+        evidence: str = "",
+        status: str = "applied",
+    ) -> int:
+        self.cursor.execute(
+            "INSERT INTO moderation_actions(guild_id, user_id, action, reason, moderator_id, rule_code, evidence, status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (guild_id, user_id, action, (reason or "")[:1000], moderator_id, rule_code or "", (evidence or "")[:1000], status),
+        )
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def get_moderation_action(self, action_id: int):
+        self.cursor.execute("SELECT * FROM moderation_actions WHERE id = ?", (action_id,))
+        return self.cursor.fetchone()
+
+    def list_moderation_actions(self, guild_id: int, limit: int = 20):
+        self.cursor.execute(
+            "SELECT * FROM moderation_actions WHERE guild_id = ? ORDER BY id DESC LIMIT ?",
+            (guild_id, max(1, min(100, int(limit)))),
+        )
+        return self.cursor.fetchall()
+
+    def add_moderation_review(
+        self,
+        guild_id: int,
+        user_id: int,
+        rule_code: str = "",
+        severity: str = "medium",
+        excerpt: str = "",
+        message_id: int | None = None,
+        channel_id: int | None = None,
+        moderator_id: int | None = None,
+    ) -> int:
+        self.cursor.execute(
+            "INSERT INTO moderation_reviews(guild_id, user_id, message_id, channel_id, rule_code, severity, excerpt, moderator_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (guild_id, user_id, message_id, channel_id, rule_code or "", severity or "medium", (excerpt or "")[:1000], moderator_id),
+        )
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def list_moderation_reviews(self, guild_id: int, status: str = "open", limit: int = 20):
+        self.cursor.execute(
+            "SELECT * FROM moderation_reviews WHERE guild_id = ? AND status = ? ORDER BY id DESC LIMIT ?",
+            (guild_id, status, max(1, min(100, int(limit)))),
+        )
+        return self.cursor.fetchall()
+
+    def resolve_moderation_review(self, review_id: int, moderator_id: int, note: str = "", status: str = "resolved") -> bool:
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE moderation_reviews SET moderator_id = ?, note = ?, status = ?, resolved_at = datetime('now', 'localtime') "
+                "WHERE id = ? AND status = 'open'",
+                (moderator_id, (note or "")[:1000], status, review_id),
+            )
+            return cur.rowcount > 0
 
     def _migrate_schema(self):
         self.cursor.execute("PRAGMA table_info(characters)")
