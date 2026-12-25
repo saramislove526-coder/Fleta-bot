@@ -1369,18 +1369,132 @@ def _fetch_single_webpage(url: str) -> dict[str, str] | None:
     return dict(result_info) if result_info else None
 
 
+def _page_error(url: str, error: str, *, status: int | None = None, final_url: str | None = None) -> dict:
+    return {"url": url, "final_url": final_url or url, "ok": False, "title": "", "content": "", "error": error, "http_status": status}
+
+
+def fetch_webpage_details(urls: list[str], limit: int = 2) -> list[dict]:
+    """URL 하나를 실제로 받아 제목/본문을 읽고, 실패 이유를 구분해 돌려준다.
+
+    - 검색이 아니라 '이 주소 읽기'다. 검색 결과가 필요하면 search_web을 쓴다.
+    - 로그인 필요/JS 렌더링 필요/크기 초과/사설망/형식 미지원을 구분해 내용을 지어내지 않는다.
+    - 리다이렉트는 최대 3홉, 매 홉 공인 IP 재검사, 본문 250KiB/8초 제한.
+    """
+    results: list[dict] = []
+    for url in (urls or [])[:limit]:
+        current = url
+        result: dict | None = None
+        for _hop in range(4):
+            if not _is_safe_public_host(current):
+                result = _page_error(url, "private_network", final_url=current)
+                break
+            if not _is_readable_webpage_url(current):
+                result = _page_error(url, "unsupported_url", final_url=current)
+                break
+            try:
+                with _get_http_client().stream(
+                    "GET",
+                    current,
+                    timeout=8.0,
+                    headers={"Accept-Encoding": "identity", "User-Agent": _DEFAULT_HEADERS.get("User-Agent", "")},
+                ) as response:
+                    if 300 <= response.status_code < 400 and response.headers.get("location"):
+                        current = str(urljoin(current, response.headers["location"].strip()))
+                        continue
+                    if response.status_code in (401, 403):
+                        result = _page_error(url, "login_required", status=response.status_code, final_url=current)
+                        break
+                    if response.status_code == 404:
+                        result = _page_error(url, "not_found", status=404, final_url=current)
+                        break
+                    if not response.is_success:
+                        result = _page_error(url, "http_error", status=response.status_code, final_url=current)
+                        break
+
+                    ctype = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    if ctype and not any(k in ctype for k in ("text/html", "application/xhtml+xml", "text/plain")):
+                        result = _page_error(url, "unsupported_type", status=response.status_code, final_url=current)
+                        break
+                    declared = response.headers.get("content-length")
+                    if declared and declared.isdigit() and int(declared) > _MAX_WEBPAGE_BYTES:
+                        result = _page_error(url, "too_large", status=response.status_code, final_url=current)
+                        break
+
+                    raw = bytearray()
+                    too_large = False
+                    for chunk in response.iter_bytes():
+                        raw.extend(chunk)
+                        if len(raw) > _MAX_WEBPAGE_BYTES:
+                            too_large = True
+                            break
+                    if too_large:
+                        result = _page_error(url, "too_large", status=response.status_code, final_url=current)
+                        break
+                    if not raw:
+                        result = _page_error(url, "empty", status=response.status_code, final_url=current)
+                        break
+                    charset = response.encoding or "utf-8"
+                    html = raw.decode(charset, errors="replace")
+                    if "text/plain" in ctype:
+                        body = " ".join(html.split())[:2000]
+                        result = {
+                            "url": url,
+                            "final_url": current,
+                            "ok": True,
+                            "title": urlparse(current).hostname or "텍스트 문서",
+                            "content": body,
+                            "error": None,
+                            "http_status": response.status_code,
+                        }
+                        break
+                    parsed = _parse_html_summary(html, current)
+                    body = parsed.get("content") or ""
+                    lowered = body.casefold()
+                    if len(body) < 40:
+                        if any(k in lowered for k in ("log in", "sign in", "로그인", "로그인이 필요")):
+                            result = _page_error(url, "login_required", status=response.status_code, final_url=current)
+                        elif any(k in html.casefold() for k in ('id="root"', 'id="app"', "javascript")) and len(html) < 20000:
+                            result = _page_error(url, "javascript_required", status=response.status_code, final_url=current)
+                        else:
+                            result = _page_error(url, "empty", status=response.status_code, final_url=current)
+                        break
+                    result = {
+                        "url": url,
+                        "final_url": current,
+                        "ok": True,
+                        "title": parsed.get("title") or urlparse(current).hostname or "웹 페이지",
+                        "content": body[:2000],
+                        "error": None,
+                        "http_status": response.status_code,
+                    }
+                    break
+            except httpx.TimeoutException:
+                result = _page_error(url, "timeout", final_url=current)
+                break
+            except httpx.HTTPError as err:
+                result = _page_error(url, "network_error", final_url=current)
+                break
+            except ValueError:
+                result = _page_error(url, "bad_url", final_url=current)
+                break
+        results.append(result or _page_error(url, "network_error"))
+    return results
+
+
 def fetch_webpage_contexts(urls: list[str], limit: int = 2) -> tuple[str | None, list[tuple[str, str]]]:
-    """공유된 일반 웹페이지 URL 목록에서 제목·본문 요약을 안전하게 추출합니다."""
+    """공유된 일반 웹페이지 URL 목록에서 제목·본문 요약을 안전하게 추출합니다.
+
+    스트리밍/크기/사설망/실패 사유 구분이 있는 fetch_webpage_details 경로를 사용합니다.
+    """
     blocks: list[str] = []
     sources: list[tuple[str, str]] = []
-    for url in (urls or [])[:limit]:
-        info = _fetch_single_webpage(url)
-        if not info:
+    for info in fetch_webpage_details(urls, limit=limit):
+        if not info.get("ok"):
             continue
-        date_tag = f" ({info['published_at']})" if info.get("published_at") else ""
+        date_tag = ""
         idx = len(blocks) + 1
-        blocks.append(f"[링크 {idx}] {info['title']}{date_tag}\n주소: {info['url']}\n본문 발췌:\n{info['content']}")
-        sources.append((info["title"], info["url"]))
+        blocks.append(f"[링크 {idx}] {info.get('title') or '웹 페이지'}\n주소: {info.get('final_url') or info['url']}\n본문 발췌:\n{info.get('content') or ''}")
+        sources.append((info.get("title") or "웹 페이지", info.get("final_url") or info["url"]))
 
     if not blocks:
         return None, []

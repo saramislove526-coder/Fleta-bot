@@ -11,6 +11,8 @@ from utils.helpers import sanitize_mentions
 log = logging.getLogger(__name__)
 
 _REPEAT_LABEL = {"daily": "매일", "weekly": "매주"}
+_ALARM_MAX_ATTEMPTS = 3
+_ALARM_RETRY_SECONDS = 60
 
 
 def repeat_label(repeat_seconds: int) -> str:
@@ -124,6 +126,62 @@ class Alarms(commands.Cog):
             ephemeral=True,
         )
 
+    @alarm.command(name="update", description="예약된 알람의 시간/메모/반복을 수정합니다.")
+    @app_commands.describe(
+        alarm_id="알람 번호 (/alarm list에서 확인)",
+        minutes="새 시각 (분 단위, 생략 시 유지)",
+        note="새 메모 (생략 시 유지)",
+        repeat="새 반복 주기",
+    )
+    @app_commands.choices(repeat=[
+        app_commands.Choice(name="반복 없음 (1회)", value="none"),
+        app_commands.Choice(name="매일 반복", value="daily"),
+        app_commands.Choice(name="매주 반복", value="weekly"),
+    ])
+    async def alarm_update(
+        self,
+        interaction: discord.Interaction,
+        alarm_id: int,
+        minutes: app_commands.Range[int, 1, 10080] | None = None,
+        note: str | None = None,
+        repeat: str | None = None,
+    ):
+        from services.intents import format_delay
+
+        row = db.get_alarm(alarm_id, interaction.user.id)
+        if row is None:
+            await interaction.response.send_message(
+                "❌ 해당 번호의 내 알람을 찾을 수 없습니다. `/alarm list`로 확인해 주세요.", ephemeral=True
+            )
+            return
+        new_fire = time.time() + int(minutes) * 60 if minutes is not None else row["fire_at"]
+        if new_fire <= time.time():
+            await interaction.response.send_message("❌ 새 시각은 현재 이후여야 합니다.", ephemeral=True)
+            return
+        if note is not None:
+            clean_note = sanitize_mentions(" ".join((note or "알람").split())[:100]) or "알람"
+        else:
+            clean_note = row["note"]
+        if repeat is None:
+            effective_repeat = row["repeat_seconds"] or 0
+        else:
+            effective_repeat = {"daily": 86400, "weekly": 604800}.get(repeat, 0)
+        updated = db.update_alarm(
+            alarm_id, interaction.user.id, new_fire, clean_note,
+            effective_repeat if repeat is not None else None,
+        )
+        if not updated:
+            await interaction.response.send_message(
+                "❌ 알람을 수정하지 못했습니다. (이미 지났거나 저장 오류가 있습니다)", ephemeral=True
+            )
+            return
+        repeat_tag = f" ({repeat_label(effective_repeat)} 반복)" if effective_repeat else ""
+        await interaction.response.send_message(
+            f"✅ 알람 `#{alarm_id}` 수정 완료! **{format_delay(int(minutes)) if minutes is not None else _format_remaining(row['fire_at'], time.time())}** 뒤로"
+            f" \"{clean_note}\"(으)로 알려줍니다.{repeat_tag}",
+            ephemeral=True,
+        )
+
     @alarm.command(name="cancel", description="예약된 알람을 취소합니다. (번호 생략 시 이 채널 알람 전체 취소)")
     @app_commands.describe(alarm_id="취소할 알람 번호 (비워두면 이 채널의 모든 알람 취소)")
     async def alarm_cancel(self, interaction: discord.Interaction, alarm_id: int | None = None):
@@ -165,25 +223,42 @@ class Alarms(commands.Cog):
                 except discord.DiscordException:
                     channel = None
             repeat = alarm["repeat_seconds"] or 0
-
-            # 반복 알람은 다음 주기로 재예약, 1회성은 삭제
-            if repeat > 0:
-                db.reschedule_alarm(alarm["id"], alarm["fire_at"] + repeat)
-            else:
-                db.delete_alarm(alarm["id"])
-
-            if not isinstance(channel, discord.abc.Messageable):
-                log.warning("Alarm channel %s not found, alarm dropped", alarm["channel_id"])
-                continue
             note = sanitize_mentions(alarm["note"] or "알람")
             repeat_tag = f" ({repeat_label(repeat)} 반복)" if repeat in (86400, 604800) else ""
+
+            async def fail(reason: str) -> None:
+                attempts = db.bump_alarm_attempt(alarm["id"], reason)
+                if attempts >= _ALARM_MAX_ATTEMPTS:
+                    db.delete_alarm(alarm["id"])
+                    log.error(
+                        "Alarm #%s dropped after %s attempts in channel %s: %s",
+                        alarm["id"], attempts, alarm["channel_id"], reason,
+                    )
+                else:
+                    db.reschedule_alarm(alarm["id"], time.time() + _ALARM_RETRY_SECONDS)
+                    log.warning(
+                        "Alarm #%s send failed (attempt %s/%s); retrying in %ss",
+                        alarm["id"], attempts, _ALARM_MAX_ATTEMPTS, _ALARM_RETRY_SECONDS,
+                    )
+
+            # 전송 성공 후에만 재예약/삭제한다. 실패 시 최대 3회 재시도.
+            if not isinstance(channel, discord.abc.Messageable):
+                await fail("channel not found")
+                continue
             try:
                 await channel.send(
                     f"⏰ <@{alarm['user_id']}> 알람 시간이에요! **{note}**{repeat_tag}",
                     allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False),
                 )
-            except discord.DiscordException:
+            except discord.DiscordException as err:
                 log.exception("Failed to send alarm to channel %s", alarm["channel_id"])
+                await fail(f"send: {type(err).__name__}: {err}")
+                continue
+            db.reset_alarm_attempts(alarm["id"])
+            if repeat > 0:
+                db.reschedule_alarm(alarm["id"], alarm["fire_at"] + repeat)
+            else:
+                db.delete_alarm(alarm["id"])
 
 
 async def setup(bot):

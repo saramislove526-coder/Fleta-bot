@@ -2,6 +2,27 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [Security & Feature Expansion] - 2026-12-25
+
+### Added
+- **프로필/이미지 경로** (`cogs/information.py`, `services/media.py`, `services/ai_service.py`):
+  - `/profile`은 봇 API로 실제 접근 가능한 표시 이름/사용자 이름/아바타/계정 생성일/서버 가입일/역할만 표시하고, bio·상태·비공개 정보는 "제공되지 않음"으로 명시합니다.
+  - 아바타/첨부는 실제 바이트를 안전하게 내려받아 데이터 URL로 변환해 비전 지원 모델에만 전달합니다. 텍스트 전용 모델에 URL만 넣지 않으며, 지원 프로바이더가 없으면 명확한 오류를 냅니다.
+  - 이미지 형식/크기(총 10MiB)/리다이렉트/공인 IP 검사를 추가하고 SVG·내부망을 차단합니다.
+- **URL 읽기 분리** (`services/web_search.py`, `cogs/information.py`):
+  - `/url`은 검색과 구분되는 단일 페이지 읽기이며, 사설망/404/로그인/JS/크기/형식/시간초과/빈 본문 실패를 구분해 안내합니다.
+- **제재/검토** (`cogs/moderation.py`, `services/moderation.py`, `database/database.py`):
+  - `/mod warn|timeout|kick|ban|unban|removetimeout|undo|audit|reviews|resolve|warn_review` 추가.
+  - 규칙 기반 탐지는 자동 제재하지 않고 검토 기록만 남깁니다. 실제 제재는 권한/역할 계층/소유자/봇 역할을 재검사하고 확인 후 실행하며, 감사 기록과 오탐 해제 절차를 제공합니다.
+- **호스팅 제어 골격** (`cogs/hosting.py`, `services/hosting.py`):
+  - `/mc status|start|stop|logs|backup`, `/site status` 추가. 기본 비활성이며 봇은 셸 대신 좁은 에이전트 API만 사용합니다. 버전/자원 허용 목록과 감사 로그를 포함합니다.
+- **알람 수정** (`cogs/alarms.py`, `database/database.py`): `/alarm update`(시간/메모/반복), 소유자/미래 시각 검사.
+- **자동 검토 반복 도배 집계** (`services/moderation.py`, `cogs/moderation.py`): 최근 30초 내 동일 내용 3회를 반복 스팸으로 집계. **실제 디스코드 검증 런북** (`docs/real-discord-verification.md`) 추가.
+
+### Fixed
+- `/profile` 역할 목록에서 `@everyone`을 제외했습니다.
+- 호스팅 명령의 서버 ID 형식 검증과 백업 확인 절차를 추가했습니다.
+
 ## [Hardening & UX Polish] - 2026-12-25
 
 ### Fixed

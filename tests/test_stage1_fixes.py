@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -143,6 +144,42 @@ class Stage1CogTests(unittest.IsolatedAsyncioTestCase):
             mock_db.delete_alarm.assert_called_once_with(1)
         bot.fetch_channel.assert_awaited_once_with(999)
         mock_channel.send.assert_awaited_once()
+
+    async def test_alarm_send_failure_retries_without_drop(self):
+        mock_channel = MagicMock(spec=discord.abc.Messageable)
+        mock_channel.send = AsyncMock(side_effect=discord.DiscordException("boom"))
+        bot = SimpleNamespace(
+            get_channel=MagicMock(return_value=mock_channel),
+            fetch_channel=AsyncMock(),
+        )
+        cog = Alarms(bot)
+        due = [{"id": 1, "user_id": 10, "channel_id": 999, "fire_at": 1.0, "note": "물", "repeat_seconds": 0}]
+        with patch("cogs.alarms.db") as mock_db:
+            mock_db.get_due_alarms.return_value = due
+            mock_db.bump_alarm_attempt.return_value = 1
+            await cog._fire_due_alarms()
+            mock_db.bump_alarm_attempt.assert_called_once_with(1, "send: DiscordException: boom")
+            mock_db.reschedule_alarm.assert_called_once()
+            self.assertGreater(mock_db.reschedule_alarm.call_args.args[1], time.time() + 50)
+            mock_db.delete_alarm.assert_not_called()
+            mock_db.reset_alarm_attempts.assert_not_called()
+
+    async def test_alarm_retry_exhaustion_deletes(self):
+        mock_channel = MagicMock(spec=discord.abc.Messageable)
+        mock_channel.send = AsyncMock(side_effect=discord.DiscordException("boom"))
+        bot = SimpleNamespace(
+            get_channel=MagicMock(return_value=mock_channel),
+            fetch_channel=AsyncMock(),
+        )
+        cog = Alarms(bot)
+        due = [{"id": 1, "user_id": 10, "channel_id": 999, "fire_at": 1.0, "note": "물", "repeat_seconds": 0}]
+        with patch("cogs.alarms.db") as mock_db:
+            mock_db.get_due_alarms.return_value = due
+            mock_db.bump_alarm_attempt.side_effect = [1, 2, 3]
+            for _ in range(3):
+                await cog._fire_due_alarms()
+            self.assertEqual(mock_db.reschedule_alarm.call_count, 2)
+            mock_db.delete_alarm.assert_called_once_with(1)
 
     async def test_userinfo_works_in_dm_without_roles(self):
         cog = Utility(SimpleNamespace())
