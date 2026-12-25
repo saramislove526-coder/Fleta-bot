@@ -2,6 +2,17 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [Deep Search & Result Verification] - 2026-12-25
+
+### Added & Improved
+- **복잡한 질문 다단계 검색 및 결과 검토 엔진** (`services/deep_search.py`, `services/ai_service.py`, `services/prompt_builder.py`):
+  - 비교(`A vs B`, `A랑 B`), 다중 항목(출시일·가격·스펙 등), 원인/분석/교차검증 질문 감지 시 하위 질의 분해(`plan_complex_search`) → 1차 병렬 검색 → 결과 검토(`review_search_results`, 누락·부실 스니펫·연도/수치 상충 감지) → 2차 보완 검색 + 주요 링크 본문 심층 열람(`fetch_webpage_contexts`) → 항목별 균형 출처 선별(`_select_balanced_items`)을 수행합니다.
+  - AI 키가 없을 때도 규칙 기반 분해·검토·보완이 동작하며, AI 키가 있을 때는 LLM 계획·검토 콜백으로 정확도를 높입니다.
+- **다중 도시 날씨·다중 통화 환율 동시 지원** (`services/web_search.py`):
+  - `_detect_cities`로 한 질문 내 여러 도시(예: `"서울이랑 도쿄 날씨 비교"`)를 한 번에 조회하고, `_search_exchange_rate`에서 여러 통화 환산 금액을 동시에 계산합니다.
+- **`/search` 명령어 심층 모드 지원** (`cogs/utility.py`, `cogs/help.py`, `config.py`):
+  - `mode` 선택(`자동 판단`, `심층 검토`, `빠른 검색`) 및 임베드 내 `🧪 검색 검토 결과`(단계 수, 하위 질의, 본문 열람·확인 현황) 표시를 추가했습니다.
+
 ## [Enhanced Search & Webpage Reader] - 2026-12-25
 
 ### Added & Improved

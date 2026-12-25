@@ -305,60 +305,100 @@ class Utility(commands.Cog):
         await interaction.response.send_message(f"🏓 퐁! **{latency}ms** {status}")
 
     # ── 웹 검색 ──
-    @app_commands.command(name="search", description="실시간 웹·뉴스·위키·날씨·환율 정보를 검색합니다.")
+    @app_commands.command(name="search", description="실시간 웹·뉴스·위키·날씨·환율 검색 및 복잡한 질문 심층 검토")
     @app_commands.describe(
-        query="검색할 키워드나 질문 (예: 서울 날씨, 100달러 환율, 손흥민 뉴스)",
+        query="검색할 키워드나 질문 (예: RTX 5080 vs RX 9070 XT 비교, 서울 날씨, 100달러 환율)",
+        mode="검색 방식 (기본: 복잡한 질문 자동 심층 검토)",
         ai_summary="검색 결과 기반 AI 요약도 함께 볼지 여부 (기본: 켜짐)",
     )
-    async def search_command(self, interaction: discord.Interaction, query: str, ai_summary: bool = True):
+    @app_commands.choices(mode=[
+        app_commands.Choice(name="자동 판단 (복잡한 질문은 심층 검토)", value="auto"),
+        app_commands.Choice(name="심층 검토 (질의 분해·교차확인·원문 열람)", value="deep"),
+        app_commands.Choice(name="빠른 검색 (단일 패스)", value="fast"),
+    ])
+    async def search_command(
+        self,
+        interaction: discord.Interaction,
+        query: str,
+        mode: str = "auto",
+        ai_summary: bool = True,
+    ):
         await interaction.response.defer()
         clean_query = query.strip()[:240]
         if not clean_query:
             await interaction.followup.send("검색어를 입력해 주세요!", ephemeral=True)
             return
 
+        from services.deep_search import deep_search, is_complex_search_query
         from services.web_search import search_web_details
-        bundle = await asyncio.to_thread(search_web_details, clean_query)
-        if not bundle:
-            await interaction.followup.send(f"🔍 **'{clean_query}'**에 대한 검색 결과를 찾지 못했어요.", ephemeral=True)
-            return
+
+        use_deep = (mode == "deep") or (mode == "auto" and is_complex_search_query(clean_query))
+        deep_result = None
+        bundle = None
+
+        if use_deep:
+            from services.ai_service import _PROVIDER_ENV
+            import os
+            has_ai = any(os.getenv(k) for k in _PROVIDER_ENV.values())
+            llm_cb = (lambda msgs, mt, tmp: _request_generation(msgs, max_tokens=mt, temperature=tmp)) if has_ai else None
+            deep_result = await asyncio.to_thread(deep_search, clean_query, llm_cb)
+            if not deep_result:
+                await interaction.followup.send(f"🔍 **'{clean_query}'**에 대한 심층 검색 결과를 찾지 못했어요.", ephemeral=True)
+                return
+            evidence_text = deep_result.context
+            items = deep_result.items
+            engines = deep_result.engines
+        else:
+            bundle = await asyncio.to_thread(search_web_details, clean_query)
+            if not bundle:
+                await interaction.followup.send(f"🔍 **'{clean_query}'**에 대한 검색 결과를 찾지 못했어요.", ephemeral=True)
+                return
+            evidence_text = bundle.context
+            items = bundle.items
+            engines = bundle.engines
 
         summary_text = ""
         if ai_summary:
             try:
+                sys_prompt = (
+                    "You are a thorough Korean research assistant. Answer ONLY from the supplied search evidence. "
+                    "If the question compares items or asks multiple parts, organize clearly per item/topic. "
+                    "Cite sources inline like [1], [2]. Highlight discrepancies or missing data openly; never invent facts."
+                )
                 ai_messages = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a concise Korean research assistant. Summarize the answer using ONLY the supplied search results. "
-                            "Cite sources inline like [1], [2]. Never invent numbers or dates missing from the sources. "
-                            "Write 2-4 clear Korean sentences."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": f"[질문] {clean_query}\n\n[검색 결과]\n{bundle.context[:3600]}",
-                    },
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": f"[질문] {clean_query}\n\n[검색 자료]\n{evidence_text[:5400]}"},
                 ]
-                summary_text = await asyncio.to_thread(_request_generation, ai_messages, max_tokens=400, temperature=0.15)
+                summary_text = await asyncio.to_thread(
+                    _request_generation,
+                    ai_messages,
+                    max_tokens=600 if use_deep else 400,
+                    temperature=0.15,
+                )
                 summary_text = sanitize_mentions(summary_text.strip())
             except Exception:
                 summary_text = ""
 
         embed = discord.Embed(
-            title=f"🔎 검색 결과: {clean_query[:200]}",
-            description=summary_text[:1200] if summary_text else "검색된 주요 출처입니다.",
-            color=discord.Color.blue(),
+            title=f"{'🧠 심층 검토 검색' if deep_result else '🔎 검색 결과'}: {clean_query[:190]}",
+            description=summary_text[:1800] if summary_text else "수집·검토된 주요 출처입니다.",
+            color=discord.Color.purple() if deep_result else discord.Color.blue(),
         )
-        for idx, item in enumerate(bundle.items[:4], 1):
+        if deep_result:
+            q_preview = " / ".join(deep_result.queries_run[:4])
+            review_val = f"{deep_result.review_summary}\n하위 질의: `{q_preview}`"
+            embed.add_field(name="🧪 검색 검토 결과", value=review_val[:1024], inline=False)
+
+        for idx, item in enumerate(items[:6], 1):
             meta_bits = [bit for bit in (item.get("engine"), item.get("published_at")) if bit]
             meta_tag = f" `({' · '.join(meta_bits)})`" if meta_bits else ""
-            snippet = " ".join((item.get("snippet") or "").split())[:220]
+            snippet = " ".join((item.get("snippet") or "").split())[:200]
             field_val = f"[{item['title'][:80]}]({item['url']}){meta_tag}\n{snippet}"
             embed.add_field(name=f"[{idx}] {item['title'][:60]}", value=field_val[:1024], inline=False)
 
-        engines_str = " · ".join(bundle.engines) if bundle.engines else "Web"
-        embed.set_footer(text=f"엔진: {engines_str} · 요청: {interaction.user.display_name}")
+        engines_str = " · ".join(engines) if engines else "Web"
+        mode_tag = f"딥서치 {deep_result.passes}단계" if deep_result else "빠른 검색"
+        embed.set_footer(text=f"{mode_tag} · 엔진: {engines_str} · 요청: {interaction.user.display_name}")
         await interaction.followup.send(embed=embed)
 
     # ── GIF / 움짤 검색 (Klipy) ──

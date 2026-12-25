@@ -56,7 +56,7 @@ _EXPLICIT_TERMS = (
 _FX_PATTERN = re.compile(
     r"(?:환율|달러|엔화|유로|위안|파운드|홍콩달러|대만달러|호주달러|캐나다달러|싱가포르달러|"
     r"\b(?:usd|jpy|eur|cny|gbp|krw|hkd|twd|aud|cad|sgd|thb|vnd)\b|"
-    r"\d+(?:\.\d+)?\s*(?:만\s*)?엔(?:\b|[\s,?.!은는이가를의]|환율|얼마|짜리))",
+    r"\d+(?:\.\d+)?\s*(?:만\s*\d*\s*)?엔(?:\b|[\s,?.!은는이가를의]|환율|얼마|짜리))",
     re.IGNORECASE,
 )
 _WEATHER_PATTERN = re.compile(
@@ -461,7 +461,8 @@ def _wiki_query_variants(query: str) -> list[str]:
     variants: list[str] = []
     # 개념/질문 꼬리표 추가 제거 (예: "광합성 원리" -> "광합성", "아이폰 16 스펙" -> "아이폰 16")
     entity = re.sub(
-        r"(?:원리|정의|뜻|의미|스펙|사양|특징|정보|역사|경력|업적|작위|출생|사망|태어난\s*해|태어났어|언제\s*태어났)[?？!.\s]*$",
+        r"(?:\s*(?:원리|정의|뜻|의미|스펙|사양|특징|정보|역사|경력|업적|차이|비교|장단점|정책|전망|출생|사망|태어난\s*해|태어났어|언제\s*태어났))+"
+        r"[?？!.\s]*$",
         "",
         core,
         flags=re.IGNORECASE,
@@ -686,16 +687,28 @@ def _search_naver(query: str, is_news: bool = False) -> list[dict[str, object]]:
     return out
 
 
-def _detect_city(query: str) -> tuple[str, float, float, str] | None:
+def _detect_cities(query: str, limit: int = 3) -> list[tuple[str, float, float, str]]:
     cleaned = re.sub(r"\s+", " ", query)
-    for city, info in _CITY_COORDS.items():
-        if city in cleaned:
-            return info
+    found: list[tuple[int, tuple[str, float, float, str]]] = []
+    seen_labels: set[str] = set()
+    # 긴 이름 우선 매칭으로 "제주도"·"제주" 등의 중복/부분 매칭 방지
+    for city in sorted(_CITY_COORDS, key=len, reverse=True):
+        idx = cleaned.find(city)
+        if idx == -1:
+            continue
+        info = _CITY_COORDS[city]
+        if info[0] in seen_labels:
+            continue
+        seen_labels.add(info[0])
+        found.append((idx, info))
+    if found:
+        found.sort(key=lambda pair: pair[0])
+        return [pair[1] for pair in found[:limit]]
 
     # 사전 테이블에 없으면 Open-Meteo 지오코딩 시도 (도시/지역명 후보 추출)
     stripped = re.sub(
         r"(?:오늘|내일|모레|이번\s*주|지금|현재|날씨|기온|온도|비\s*와|비와|눈\s*와|눈와|"
-        r"강수\s*확률|미세먼지|일기예보|어때|알려줘|알려|어떨까|춥나|덥나|weather|forecast|[?？!.])",
+        r"강수\s*확률|미세먼지|일기예보|어때|비교|알려줘|알려|어떨까|춥나|덥나|weather|forecast|[?？!.])",
         " ",
         cleaned,
         flags=re.IGNORECASE,
@@ -722,75 +735,82 @@ def _detect_city(query: str) -> tuple[str, float, float, str] | None:
                     label = best.get("name") or candidate
                     if best.get("country") and best.get("country_code") != "KR":
                         label = f"{label} ({best['country']})"
-                    return (
+                    return [(
                         label,
                         float(best["latitude"]),
                         float(best["longitude"]),
                         str(best.get("timezone") or "Asia/Seoul"),
-                    )
+                    )]
         except (httpx.HTTPError, ValueError, TypeError, KeyError):
             pass
-    return _CITY_COORDS["서울"] if _WEATHER_PATTERN.search(query) else None
+    return [_CITY_COORDS["서울"]] if _WEATHER_PATTERN.search(query) else []
+
+
+def _detect_city(query: str) -> tuple[str, float, float, str] | None:
+    cities = _detect_cities(query, limit=1)
+    return cities[0] if cities else None
 
 
 def _search_weather(query: str) -> list[dict[str, object]]:
-    city_info = _detect_city(query)
-    if not city_info:
+    cities = _detect_cities(query, limit=3)
+    if not cities:
         return []
-    label, lat, lon, tz = city_info
-    try:
-        resp = _http_get(
-            OPEN_METEO_FORECAST_URL,
-            params={
-                "latitude": lat,
-                "longitude": lon,
-                "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
-                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum",
-                "timezone": tz,
-                "forecast_days": 3,
-            },
-            timeout=8.0,
-        )
-        if not resp.is_success:
-            return []
-        data = resp.json()
-        cur = data.get("current") or {}
-        daily = data.get("daily") or {}
-        temp = cur.get("temperature_2m")
-        feels = cur.get("apparent_temperature")
-        humidity = cur.get("relative_humidity_2m")
-        wind = cur.get("wind_speed_10m")
-        precip = cur.get("precipitation")
-        wmo = _WMO_WEATHER_KO.get(cur.get("weather_code"), "정보 있음")
+    out: list[dict[str, object]] = []
+    now_label = datetime.now(_KST).strftime("%Y-%m-%d %H:%M KST")
+    for idx, (label, lat, lon, tz) in enumerate(cities):
+        try:
+            resp = _http_get(
+                OPEN_METEO_FORECAST_URL,
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
+                    "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum",
+                    "timezone": tz,
+                    "forecast_days": 3,
+                },
+                timeout=8.0,
+            )
+            if not resp.is_success:
+                continue
+            data = resp.json()
+            cur = data.get("current") or {}
+            daily = data.get("daily") or {}
+            temp = cur.get("temperature_2m")
+            feels = cur.get("apparent_temperature")
+            humidity = cur.get("relative_humidity_2m")
+            wind = cur.get("wind_speed_10m")
+            precip = cur.get("precipitation")
+            wmo = _WMO_WEATHER_KO.get(cur.get("weather_code"), "정보 있음")
 
-        lines = [
-            f"{label} 현재 날씨: {wmo}, 기온 {temp}°C (체감 {feels}°C), 습도 {humidity}%, 강수량 {precip}mm, 풍속 {wind}km/h."
-        ]
-        times = daily.get("time") or []
-        tmax = daily.get("temperature_2m_max") or []
-        tmin = daily.get("temperature_2m_min") or []
-        pop = daily.get("precipitation_probability_max") or []
-        dwmo = daily.get("weather_code") or []
-        day_names = ["오늘", "내일", "모레"]
-        for i in range(min(3, len(times))):
-            day_tag = day_names[i] if i < len(day_names) else times[i]
-            d_desc = _WMO_WEATHER_KO.get(dwmo[i], "맑음") if i < len(dwmo) else ""
-            d_min = tmin[i] if i < len(tmin) else "-"
-            d_max = tmax[i] if i < len(tmax) else "-"
-            d_pop = pop[i] if i < len(pop) else "-"
-            lines.append(f"{day_tag}({times[i]}): {d_desc}, 최저 {d_min}°C / 최고 {d_max}°C, 강수확률 {d_pop}%")
+            lines = [
+                f"{label} 현재 날씨: {wmo}, 기온 {temp}°C (체감 {feels}°C), 습도 {humidity}%, 강수량 {precip}mm, 풍속 {wind}km/h."
+            ]
+            times = daily.get("time") or []
+            tmax = daily.get("temperature_2m_max") or []
+            tmin = daily.get("temperature_2m_min") or []
+            pop = daily.get("precipitation_probability_max") or []
+            dwmo = daily.get("weather_code") or []
+            day_names = ["오늘", "내일", "모레"]
+            for i in range(min(3, len(times))):
+                day_tag = day_names[i] if i < len(day_names) else times[i]
+                d_desc = _WMO_WEATHER_KO.get(dwmo[i], "맑음") if i < len(dwmo) else ""
+                d_min = tmin[i] if i < len(tmin) else "-"
+                d_max = tmax[i] if i < len(tmax) else "-"
+                d_pop = pop[i] if i < len(pop) else "-"
+                lines.append(f"{day_tag}({times[i]}): {d_desc}, 최저 {d_min}°C / 최고 {d_max}°C, 강수확률 {d_pop}%")
 
-        now_label = datetime.now(_KST).strftime("%Y-%m-%d %H:%M KST")
-        return [{
-            "url": f"https://open-meteo.com/en/docs#latitude={lat:.4f}&longitude={lon:.4f}",
-            "title": f"{label} 실시간 날씨 및 3일 예보 (Open-Meteo)",
-            "snippet": " | ".join(lines)[:700],
-            "score": 0.96,
-            "published_at": now_label,
-            "engine": "Open-Meteo",
-        }]
-    except (httpx.HTTPError, ValueError, TypeError, KeyError):
-        return []
+            out.append({
+                "url": f"https://open-meteo.com/en/docs#latitude={lat:.4f}&longitude={lon:.4f}",
+                "title": f"{label} 실시간 날씨 및 3일 예보 (Open-Meteo)",
+                "snippet": " | ".join(lines)[:700],
+                "score": max(0.85, 0.96 - idx * 0.02),
+                "published_at": now_label,
+                "engine": "Open-Meteo",
+            })
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            continue
+    return out
 
 
 def _search_exchange_rate(query: str) -> list[dict[str, object]]:
@@ -814,30 +834,55 @@ def _search_exchange_rate(query: str) -> list[dict[str, object]]:
                 krw_val = (krw / r) * unit
                 parts.append(f"{unit}{ko_name}({code}) = {krw_val:,.2f}원")
 
-        # 사용자가 "100달러", "5만엔", "25유로"처럼 특정 금액을 물어보면 바로 계산해 넣어줍니다.
-        conv_match = re.search(
-            r"(\d+(?:,\d+)*(?:\.\d+)?)\s*(만\s*)?(달러|엔화|엔|유로|위안|파운드|홍콩달러|대만달러|호주달러|캐나다달러|싱가포르달러|바트|동|usd|jpy|eur|cny|gbp)",
+        # 사용자가 "100달러", "5만엔", "1만5000엔", "25유로"처럼 특정 금액을 물어보면 모두 계산해 넣어줍니다.
+        calc_parts = []
+        seen_calcs: set[str] = set()
+        for conv_match in re.finditer(
+            r"(?:(\d+(?:,\d+)*(?:\.\d+)?)\s*만\s*(\d+(?:,\d+)*)?|(\d+(?:,\d+)*(?:\.\d+)?))\s*(달러|엔화|엔|유로|위안|파운드|홍콩달러|대만달러|호주달러|캐나다달러|싱가포르달러|바트|동|usd|jpy|eur|cny|gbp)",
             query,
             re.IGNORECASE,
-        )
-        if conv_match:
-            raw_num = float(conv_match.group(1).replace(",", ""))
-            if conv_match.group(2):
-                raw_num *= 10000
-            token = conv_match.group(3)
-            target_code, target_name = None, token
-            for pat, code, _u, ko_name in _CURRENCIES:
-                if re.search(pat, token, re.IGNORECASE):
-                    target_code, target_name = code, ko_name
-                    break
+        ):
+            if conv_match.group(1):
+                raw_num = float(conv_match.group(1).replace(",", "")) * 10000
+                if conv_match.group(2):
+                    raw_num += float(conv_match.group(2).replace(",", ""))
+            else:
+                raw_num = float(conv_match.group(3).replace(",", ""))
+            token = conv_match.group(4)
+            _token_map = {
+                "달러": ("USD", "달러"), "usd": ("USD", "달러"),
+                "엔화": ("JPY", "엔"), "엔": ("JPY", "엔"), "jpy": ("JPY", "엔"),
+                "유로": ("EUR", "유로"), "eur": ("EUR", "유로"),
+                "위안": ("CNY", "위안"), "cny": ("CNY", "위안"),
+                "파운드": ("GBP", "파운드"), "gbp": ("GBP", "파운드"),
+                "홍콩달러": ("HKD", "홍콩달러"), "대만달러": ("TWD", "대만달러"),
+                "호주달러": ("AUD", "호주달러"), "캐나다달러": ("CAD", "캐나다달러"),
+                "싱가포르달러": ("SGD", "SGD"), "바트": ("THB", "바트"), "동": ("VND", "동"),
+            }
+            mapped = _token_map.get(token.casefold())
+            if mapped:
+                target_code, target_name = mapped
+                if target_code == "SGD":
+                    target_name = "싱가포르달러"
+            else:
+                target_code, target_name = None, token
+                for pat, code, _u, ko_name in _CURRENCIES:
+                    if re.search(pat, conv_match.group(0), re.IGNORECASE):
+                        target_code, target_name = code, ko_name
+                        break
             if target_code and isinstance(rates.get(target_code), (int, float)) and rates[target_code] > 0:
+                calc_key = f"{raw_num}:{target_code}"
+                if calc_key in seen_calcs:
+                    continue
+                seen_calcs.add(calc_key)
                 converted = (krw / rates[target_code]) * raw_num
-                parts.insert(0, f"[계산] {raw_num:g}{target_name}({target_code}) ≈ {converted:,.0f}원")
+                calc_parts.append(f"[계산] {raw_num:g}{target_name}({target_code}) ≈ {converted:,.0f}원")
 
+        all_parts = calc_parts + parts
         return [{
             "url": "https://open.er-api.com/v6/latest/USD",
             "title": "실시간 주요 통화 대 원화(KRW) 환율",
-            "snippet": f"매매기준 추정 환율: {', '.join(parts)} (기준시각: {updated or '최신'})"[:700],
+            "snippet": f"매매기준 추정 환율: {', '.join(all_parts)} (기준시각: {updated or '최신'})"[:700],
             "score": 0.96,
             "published_at": updated,
             "engine": "ExchangeRate",

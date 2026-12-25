@@ -20,7 +20,7 @@
   - SQLite (`WAL` 모드, thread-local 연결, 인덱스) 기반 유저/캐릭터/기억/대화/요약/호감도/기분/알람/설정 저장
   - `MoodService` (`services/mood.py`): 추가 LLM 호출 없는 맥락·시간 감쇠 기반 캐릭터 기분 시스템
   - 멀티 프로바이더 무료 우선 AI 폴백 체인 (`Upstage`, `Groq`, `NVIDIA`, `Gemini`, `OpenRouter`, `HuggingFace`, `Ollama` 우선, 유료 `OpenAI` 후순위) + 스레드 안전 라운드로빈/쿨다운 + `httpx.Client` 커넥션 풀
-  - 하이브리드 웹 검색(`services/web_search.py`): Tavily/Naver(선택 키) + 무료 내장 엔진(Open-Meteo 날씨, 실시간 환율, Google 뉴스 KR RSS, 한·영 위키백과, DuckDuckGo IA) + 공개 웹페이지 본문 읽기 + 수치·날짜 근거 검증(`grounding.py`)
+  - 하이브리드 웹 검색(`services/web_search.py`, `services/deep_search.py`): Tavily/Naver(선택 키) + 무료 내장 엔진(Open-Meteo 날씨, 실시간 환율, Google 뉴스 KR RSS, 한·영 위키백과, DuckDuckGo IA) + 복합 질문 분해·결과 검토·본문 심층 열람 + 공개 웹페이지 본문 읽기 + 수치·날짜 근거 검증(`grounding.py`)
   - 유튜브 영상 인식(`services/youtube_service.py`): 직접 링크·멘션·답장(임베드/미캐시 메시지 포함)에서 제목·설명·자막·썸네일을 무료로 추출해 응답에 반영
 
 > **참고**: `.github/workflows/python-checks.yml`이 루트 파일과 `Fleta bot/` 미러 디렉터리 주요 파일 간 `cmp` 일치를 검사하므로, 구조 정리 전까지는 모든 공유 수정분을 `Fleta bot/`에도 동일하게 동기화합니다.

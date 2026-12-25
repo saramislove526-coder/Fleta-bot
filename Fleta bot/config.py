@@ -91,8 +91,10 @@ DISCORD_GUILD_ID = int(os.getenv("DISCORD_GUILD_ID", "0"))
 PUBLIC_CHARACTER_CHANNEL_ID = int(os.getenv("PUBLIC_CHARACTER_CHANNEL_ID", "0"))
 CHAT_TRIGGER = os.getenv("CHAT_TRIGGER", "플레타")  # 메시지를 이 이름으로 시작하면 봇이 대답합니다.
 CONVERSATION_TIMEOUT_SECONDS = int(os.getenv("CONVERSATION_TIMEOUT_SECONDS", "300"))
-# 사실 질문이나 "검색/최신/뉴스" 같은 말이 나오면 웹 검색을 합니다. 검색하려면 TAVILY_API_KEY도 있어야 합니다.
+# 사실 질문이나 "검색/최신/뉴스" 같은 말이 나오면 웹 검색을 합니다. 키가 없어도 무료 내장 검색이 동작합니다.
 AUTO_WEB_SEARCH = os.getenv("AUTO_WEB_SEARCH", "true").lower() == "true"
+# 비교·분석·교차검증 같은 복잡한 질문은 다중 검색→결과 검토→보완 열람을 자동 수행합니다.
+AUTO_DEEP_SEARCH = os.getenv("AUTO_DEEP_SEARCH", "true").lower() == "true"
 
 # 유휴 상태 자동 대화 주제입니다. 도배 방지를 위해 기본은 꺼 둡니다.
 IDLE_TOPIC_ENABLED = os.getenv("IDLE_TOPIC_ENABLED", "false").lower() == "true"

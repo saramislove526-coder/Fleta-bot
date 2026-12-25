@@ -6,6 +6,7 @@ import httpx
 import random
 
 from config import (
+    AUTO_DEEP_SEARCH,
     AUTO_WEB_SEARCH,
     AI_PROVIDER,
     GEMINI_API_URL,
@@ -33,6 +34,7 @@ from config import (
 )
 from database.database import db
 from services.affection import AffectionService
+from services.deep_search import deep_search, is_complex_search_query
 from services.grounding import extract_claims, find_unsupported_claims
 from services.memory import remember_message, save_memory
 from services.mood import MoodService
@@ -98,6 +100,7 @@ _provider_cooldowns: dict[str, float] = {}
 # "프로바이더|모델" 단위 쿨다운 (특정 모델 삭제·존재 안 함 등 → 해당 모델만 제외하고 나머지는 계속 사용)
 _model_cooldowns: dict[str, float] = {}
 _ORIGINAL_HTTPX_POST = httpx.post
+_ORIGINAL_SEARCH_WEB = search_web
 _HTTP_CLIENT: httpx.Client | None = None
 _HTTP_CLIENT_LOCK = threading.Lock()
 
@@ -484,6 +487,16 @@ def _request_generation(
     raise AIServiceError("모든 AI 프로바이더 접속에 실패했습니다: " + " | ".join(errors))
 
 
+_ORIGINAL_REQUEST_GENERATION = _request_generation
+
+
+def _deep_search_llm_callback():
+    has_ai_key = any(os.getenv(env_name) for env_name in _PROVIDER_ENV.values())
+    if (_request_generation is _ORIGINAL_REQUEST_GENERATION) and not has_ai_key:
+        return None
+    return lambda msgs, max_tok, temp: _request_generation(msgs, max_tokens=max_tok, temperature=temp)
+
+
 def _summarize_conversation(user_id: int, character_id: int) -> None:
     if db.count_conversations(user_id, character_id) < SUMMARY_TRIGGER_COUNT:
         return
@@ -542,7 +555,7 @@ def _revise_with_evidence(draft: str, evidence: str, question: str, unsupported:
             "Do not add new facts. Output only the rewritten reply."
         )},
         {"role": "user", "content": (
-            f"[검색 자료]\n{evidence[:3600]}\n\n"
+            f"[검색 자료]\n{evidence[:5400]}\n\n"
             f"[사용자 질문]\n{question[:500]}\n\n"
             f"[초안]\n{draft}\n\n"
             f"[자료에서 확인되지 않은 표현]\n{', '.join(unsupported)}"
@@ -737,9 +750,19 @@ async def generate_response(
                 except Exception:
                     recent_rows = []
             search_query = contextualize_search_query(original_message, recent_rows)
-        search_result = await asyncio.to_thread(search_web, search_query)
-        if search_result:
-            search_context, sources = search_result
+        if AUTO_DEEP_SEARCH and search_web is _ORIGINAL_SEARCH_WEB and is_complex_search_query(search_query):
+            deep_result = await asyncio.to_thread(
+                deep_search,
+                search_query,
+                _deep_search_llm_callback(),
+            )
+            if deep_result:
+                search_context = deep_result.context
+                sources = deep_result.sources
+        else:
+            search_result = await asyncio.to_thread(search_web, search_query)
+            if search_result:
+                search_context, sources = search_result
 
     # 웹 검색 출처와 직접 읽은 웹페이지 출처를 중복 없이 병합합니다.
     combined_sources = list(sources)
