@@ -253,9 +253,10 @@ class Events(commands.Cog):
         if self.bot.user:
             prompt = re.sub(rf"<@!?{self.bot.user.id}>", "", prompt).strip()
 
-        # 호출 트리거 이름으로 시작한 경우 트리거 이름 떼어내기 (한글 글자 수 기준 안전 슬라이싱)
+        # 호출 트리거 이름으로 시작한 경우 트리거 이름과 호칭 조사(야/아/님) 떼어내기
         if triggered and CHAT_TRIGGER and prompt.startswith(CHAT_TRIGGER):
-            prompt = prompt[len(CHAT_TRIGGER):].strip()
+            tail = prompt[len(CHAT_TRIGGER):]
+            prompt = re.sub(r"^(?:(?:야|아|님)(?=[\s,!?:.]|$))?[\s,!?:.]*", "", tail).strip()
 
         # (로그용) 유저가 실제로 입력한 질문 — reply/이모지/이미지 컨텍스트가 붙기 전 시점
         user_question = prompt

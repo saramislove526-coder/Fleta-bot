@@ -157,6 +157,25 @@ class AI(commands.Cog):
                 ephemeral=True,
             )
 
+    @memory_remove.autocomplete("memory_id")
+    async def memory_remove_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        character = db.get_selected_character(interaction.user.id)
+        if not character:
+            return []
+        query = (current or "").strip().casefold()
+        choices: list[app_commands.Choice[int]] = []
+        for row in get_memories_detailed(interaction.user.id, character["id"], limit=50):
+            tag = _CATEGORY_LABELS.get(row.get("category") or "general", "일반")
+            label = f"#{row['id']} [{tag}] {truncate(row['memory'], 75)}"
+            if query and query not in label.casefold():
+                continue
+            choices.append(app_commands.Choice(name=label[:100], value=int(row["id"])))
+            if len(choices) >= 25:
+                break
+        return choices
+
     @memory.command(name="clear", description="현재 캐릭터에 저장된 내 기억을 모두 지웁니다.")
     async def memory_clear(self, interaction: discord.Interaction):
         character = db.get_selected_character(interaction.user.id)

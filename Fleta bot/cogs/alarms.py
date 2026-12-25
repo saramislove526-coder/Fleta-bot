@@ -2,6 +2,7 @@ import logging
 import time
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 
 from database.database import db
@@ -36,15 +37,19 @@ def _format_remaining(fire_at: float, now: float) -> str:
 
 
 def describe_alarm(alarm) -> str:
-    """알람 한 건을 '• **메모** — 3시간 20분 후 · 매일 반복' 형태로 요약."""
+    """알람 한 건을 '• `#3` **메모** — 3시간 20분 후 · 매일 반복' 형태로 요약."""
     now = time.time()
     repeat = alarm["repeat_seconds"] or 0
     repeat_tag = f" · {repeat_label(repeat)} 반복" if repeat in (86400, 604800) else ""
-    return f"• **{alarm['note'] or '알람'}** — {_format_remaining(alarm['fire_at'], now)} 후{repeat_tag}"
+    alarm_id = alarm["id"] if "id" in alarm.keys() else None
+    id_tag = f"`#{alarm_id}` " if alarm_id is not None else ""
+    return f"• {id_tag}**{alarm['note'] or '알람'}** — {_format_remaining(alarm['fire_at'], now)} 후{repeat_tag}"
 
 
 class Alarms(commands.Cog):
     """저장된 알람을 주기적으로 확인해 시간이 되면 유저를 멘션하며 알려준다."""
+
+    alarm = app_commands.Group(name="alarm", description="예약된 알람을 확인·추가·취소합니다.")
 
     def __init__(self, bot):
         self.bot = bot
@@ -65,6 +70,91 @@ class Alarms(commands.Cog):
     @alarm_loop.before_loop
     async def before_alarm_loop(self):
         await self.bot.wait_until_ready()
+
+    @alarm.command(name="list", description="예약된 내 알람 목록을 확인합니다.")
+    async def alarm_list(self, interaction: discord.Interaction):
+        channel_id = interaction.channel.id if interaction.channel else None
+        rows = db.get_user_alarms(interaction.user.id, channel_id)
+        if not rows:
+            await interaction.response.send_message(
+                "😴 이 채널에 예약된 알람이 없어요. `/alarm add` 또는 `\"10분 뒤에 알려줘\"`로 설정할 수 있어요.",
+                ephemeral=True,
+            )
+            return
+        lines = "\n".join(describe_alarm(row) for row in rows[:15])
+        await interaction.response.send_message(
+            sanitize_mentions(f"⏰ 예약된 알람 **{len(rows)}개**:\n{lines}")[:1980],
+            ephemeral=True,
+        )
+
+    @alarm.command(name="add", description="새 알람을 예약합니다.")
+    @app_commands.describe(
+        minutes="몇 분 뒤에 알릴까요? (1 ~ 10080분)",
+        note="알람 메모 내용",
+        repeat="반복 주기 (선택)",
+    )
+    @app_commands.choices(repeat=[
+        app_commands.Choice(name="반복 없음 (1회)", value="none"),
+        app_commands.Choice(name="매일 반복", value="daily"),
+        app_commands.Choice(name="매주 반복", value="weekly"),
+    ])
+    async def alarm_add(
+        self,
+        interaction: discord.Interaction,
+        minutes: app_commands.Range[int, 1, 10080],
+        note: str = "알람",
+        repeat: str = "none",
+    ):
+        if interaction.channel is None:
+            await interaction.response.send_message("이 채널에서는 알람을 설정할 수 없습니다.", ephemeral=True)
+            return
+        clean_note = sanitize_mentions(" ".join((note or "알람").split())[:100]) or "알람"
+        repeat_seconds = {"daily": 86400, "weekly": 604800}.get(repeat, 0)
+        alarm_id = db.add_alarm(
+            interaction.user.id,
+            interaction.channel.id,
+            time.time() + int(minutes) * 60,
+            clean_note,
+            repeat_seconds,
+        )
+        from services.intents import format_delay
+        repeat_tag = f" ({repeat_label(repeat_seconds)} 반복)" if repeat_seconds else ""
+        await interaction.response.send_message(
+            f"⏰ 알람 `#{alarm_id}` 설정 완료! **{format_delay(int(minutes))}** 뒤에 \"{clean_note}\"(으)로 알려드릴게요.{repeat_tag}",
+            ephemeral=True,
+        )
+
+    @alarm.command(name="cancel", description="예약된 알람을 취소합니다. (번호 생략 시 이 채널 알람 전체 취소)")
+    @app_commands.describe(alarm_id="취소할 알람 번호 (비워두면 이 채널의 모든 알람 취소)")
+    async def alarm_cancel(self, interaction: discord.Interaction, alarm_id: int | None = None):
+        if alarm_id is not None:
+            if db.cancel_alarm_by_id(interaction.user.id, alarm_id):
+                await interaction.response.send_message(f"🔕 알람 `#{alarm_id}`을 취소했어요.", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"알람 `#{alarm_id}`을 찾을 수 없어요.", ephemeral=True)
+            return
+        channel_id = interaction.channel.id if interaction.channel else None
+        count = db.cancel_user_alarms(interaction.user.id, channel_id)
+        if count:
+            await interaction.response.send_message(f"🔕 이 채널의 알람 **{count}개**를 모두 취소했어요!", ephemeral=True)
+        else:
+            await interaction.response.send_message("😴 이 채널에 취소할 알람이 없어요.", ephemeral=True)
+
+    @alarm_cancel.autocomplete("alarm_id")
+    async def alarm_cancel_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        channel_id = interaction.channel.id if interaction.channel else None
+        rows = db.get_user_alarms(interaction.user.id, channel_id)
+        q = (current or "").strip().casefold()
+        choices: list[app_commands.Choice[int]] = []
+        now = time.time()
+        for row in rows[:25]:
+            label = f"#{row['id']} {row['note'] or '알람'} ({_format_remaining(row['fire_at'], now)} 후)"
+            if q and q not in label.casefold():
+                continue
+            choices.append(app_commands.Choice(name=label[:100], value=int(row["id"])))
+        return choices
 
     async def _fire_due_alarms(self):
         for alarm in db.get_due_alarms(time.time()):

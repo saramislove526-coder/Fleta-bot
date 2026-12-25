@@ -2,6 +2,24 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [Hardening & UX Polish] - 2026-12-25
+
+### Fixed
+- **답장/메타데이터 오염 방지** (`services/ai_service.py`):
+  - 다른 사람 메시지에 답장할 때 붙는 `[답장한 메시지 - ...]`, 이모지·스티커·첨부 메타 줄이 호출자의 장기 기억(`remember_message`), 호감도, 기분 평가에 섞여 들어가던 버그를 수정했습니다.
+- **SQLite 동시성·KST 일일 초기화·아바타 검증·호출어 파싱 보완** (`services/affection.py`, `database/database.py`, `ui/status_card.py`, `cogs/events.py`, `services/intents.py`):
+  - `AffectionService` 쿨다운 딕셔너리 스레드 락 및 트랜잭션 격리, UTC 호스팅 서버에서도 KST 기준 자정으로 동작하는 첫 인사 판정(`+9 hours`)·알람 시각 파싱 적용, `generate_response()`의 기억·호감도·대화 저장 DB 작업을 `asyncio.to_thread`로 오프로드했습니다.
+  - `ui/status_card.py` 썸네일 URL `http://`/`https://` 검증 추가로 잘못된 아바타 URL 전송 오류를 차단했습니다.
+  - `플레타야`, `플레타님`, `플레타,` 호출 시 호칭 조사·구두점 잔여물이 프롬프트에 남지 않도록 정제했습니다.
+- **검색 정확도·균형 심층 열람 개선** (`services/deep_search.py`, `services/web_search.py`):
+  - 비교 검색 시 한쪽 주제의 동음이의 문서 2개 대신 비교 대상별로 본문을 균형 있게 심층 열람하고, 관련 없는 위키백과 괄호 동음이의(예: `파이썬 (미사일)`) 점수 감점/제외, 괄호 내부 쉼표 분리 오작동 방지, 답장 팩트체크 질문(`"이거 진짜야?"`) 연동을 추가했습니다.
+
+### Added
+- **슬래시 명령어 자동완성 & 충돌 해결** (`cogs/character.py`, `cogs/ai.py`):
+  - `/character select|edit|delete` 캐릭터명 자동완성 및 본인 캐릭터 이름 우선 선택, `/memory remove` 기억 번호 자동완성을 추가했습니다.
+- **`/alarm` 슬래시 명령어 그룹** (`cogs/alarms.py`, `cogs/help.py`, `database/database.py`):
+  - `/alarm list`, `/alarm add`, `/alarm cancel`(개별 번호 자동완성 및 채널 일괄 취소)을 추가했습니다.
+
 ## [Deep Search & Result Verification] - 2026-12-25
 
 ### Added & Improved

@@ -207,7 +207,7 @@ def _rule_based_plan(query: str) -> SearchPlan:
     if not sub_queries and ("," in core or " 및 " in core or "이랑 " in core or "랑 " in core or "하고 " in core):
         parts = [
             p.strip()
-            for p in re.split(r"\s*(?:,|및)\s*|(?<!결)(?<!효)(?<!성)(?<!학)(?:이랑|랑|하고)\s+", core)
+            for p in re.split(r"\s*(?:,|및)\s*(?![^()]*\))|(?<!결)(?<!효)(?<!성)(?<!학)(?:이랑|랑|하고)\s+", core)
             if p.strip()
         ]
         if len(parts) >= 2:
@@ -291,8 +291,12 @@ def plan_complex_search(query: str, llm_fn: LLMCallback | None = None) -> Search
         return baseline
 
 
-def _pick_readable_urls(items: list[dict[str, str]], limit: int = 2) -> list[str]:
-    candidates: list[str] = []
+def _pick_readable_urls(
+    items: list[dict[str, str]],
+    limit: int = 2,
+    aspects: list[str] | None = None,
+) -> list[str]:
+    eligible: list[dict[str, str]] = []
     for item in items:
         url = str(item.get("url") or "")
         if not url:
@@ -302,11 +306,33 @@ def _pick_readable_urls(items: list[dict[str, str]], limit: int = 2) -> list[str
             continue
         if item.get("engine") in ("Open-Meteo", "ExchangeRate"):
             continue
-        if url not in candidates:
-            candidates.append(url)
+        eligible.append(item)
+
+    if not eligible:
+        return []
+
+    candidates: list[str] = []
+    if aspects and len(aspects) >= 2:
+        for aspect in aspects[:4]:
+            toks = _aspect_tokens(aspect)
+            if not toks:
+                continue
+            for item in eligible:
+                u = str(item.get("url") or "")
+                hay = f"{item.get('title', '')} {item.get('snippet', '')}".casefold()
+                if u not in candidates and any(t in hay for t in toks):
+                    candidates.append(u)
+                    break
+            if len(candidates) >= limit:
+                return candidates[:limit]
+
+    for item in eligible:
+        u = str(item.get("url") or "")
+        if u not in candidates:
+            candidates.append(u)
         if len(candidates) >= limit:
             break
-    return candidates
+    return candidates[:limit]
 
 
 def _aspect_tokens(aspect: str) -> list[str]:
@@ -376,7 +402,7 @@ def _rule_based_review(
             if candidate not in plan.sub_queries and candidate not in follow_ups:
                 follow_ups.append(candidate)
 
-    urls_to_read = _pick_readable_urls(items, limit=2) if (thin_evidence or is_complex_search_query(query)) else []
+    urls_to_read = _pick_readable_urls(items, limit=2, aspects=aspects) if (thin_evidence or is_complex_search_query(query)) else []
     sufficient = (coverage >= 0.8) and (not missing) and (not thin_evidence)
 
     notes_parts = [f"확인 항목 {len(covered)}/{total}"]

@@ -131,6 +131,14 @@ class Database:
             self.conn.commit()
         return len(ids)
 
+    def cancel_alarm_by_id(self, user_id: int, alarm_id: int) -> bool:
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM alarms WHERE id = ? AND user_id = ?",
+                (alarm_id, user_id),
+            )
+            return cur.rowcount > 0
+
     def create_character(self, owner_id, name, description="", personality="", speech="", world="", avatar="", is_public=0):
         self.cursor.execute(
             "INSERT INTO characters(owner_id, name, description, personality, speech, world, avatar, is_public) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -380,9 +388,9 @@ class Database:
             return cur.rowcount
 
     def clear_conversation(self, user_id, character_id):
-        self.cursor.execute("DELETE FROM conversations WHERE user_id = ? AND character_id = ?", (user_id, character_id))
-        self.cursor.execute("DELETE FROM summaries WHERE user_id = ? AND character_id = ?", (user_id, character_id))
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute("DELETE FROM conversations WHERE user_id = ? AND character_id = ?", (user_id, character_id))
+            self.conn.execute("DELETE FROM summaries WHERE user_id = ? AND character_id = ?", (user_id, character_id))
 
     def close_thread_connection(self):
         cursor = getattr(self._local, "cursor", None)

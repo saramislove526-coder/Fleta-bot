@@ -1,10 +1,11 @@
 """자연어 지시 인식: 대화 중 알람/타이머 요청을 알아듣는다."""
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from services.ai_service import _request_generation
 
 log = logging.getLogger(__name__)
+_KST = timezone(timedelta(hours=9))
 
 # 이 키워드가 있을 때만 분류기를 호출한다 (API 절약)
 ALARM_CUES = (
@@ -43,7 +44,7 @@ def detect_alarm_intent(user_message: str) -> dict | None:
     성공 시 {"type": "alarm", "delay_minutes": int, "note": str,
              "repeat": "none"|"daily"|"weekly"}, 아니면 None.
     """
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    now_str = datetime.now(_KST).strftime("%Y-%m-%d %H:%M (KST)")
     system = (
         "You are an intent parser for a Korean Discord companion bot. "
         f"Current local time: {now_str}. "

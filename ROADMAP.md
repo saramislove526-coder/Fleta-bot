@@ -9,10 +9,10 @@
 
 - **진입점**: `main.py` → `bot.py` (`discord.py` `commands.Bot`, Cog 기반 구조, `SIGINT`/`SIGTERM` 및 `/봇재시작` 지원, 종료 시 리소스 정리)
 - **Cog 계층** (`cogs/`):
-  - `ai.py`: `/status`, `/clear`, `/memory list|add|remove|clear`
-  - `character.py`: `/character create|edit|list|public|current|select|delete` + 포럼 채널 공개 게시 + 페이지네이션
+  - `ai.py`: `/status`, `/clear`, `/memory list|add|remove(자동완성)|clear`
+  - `character.py`: `/character create|edit|list|public|current|select|delete` + 자동완성 + 포럼 채널 공개 게시 + 페이지네이션
   - `events.py`: `on_message` 멘션/답장/이름 호출 처리, 유휴 자동 주제 말걸기, 자연어 알람/GIF 감지, Components V2 호감도·기분 카드 전송
-  - `alarms.py`: SQLite 기반 20초 주기 알람 루프 (1회성/매일/매주 반복, `fetch_channel` 폴백)
+  - `alarms.py`: `/alarm list|add|cancel` + SQLite 기반 20초 주기 알람 루프 (1회성/매일/매주 반복, `fetch_channel` 폴백)
   - `admin.py`: `/sync`, `/set_log_channel`, `/set_chat_log_channel`, `/호출설정`, `/봇재시작`
   - `utility.py`: `/search`, `/summarize`, `/poll`, `/serverinfo`, `/userinfo`, `/avatar`, `/dice`, `/choose`, `/translate`, `/calc`, `/ping`, `/gif`
   - `help.py`: `/help`

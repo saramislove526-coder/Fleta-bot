@@ -504,6 +504,42 @@ class Character(commands.Cog):
         embed.set_footer(text="일반 채팅을 입력하면 이 캐릭터와 대화합니다.")
         await interaction.response.send_message(embed=embed)
 
+    async def _owned_character_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        query = (current or "").strip().casefold()
+        choices: list[app_commands.Choice[str]] = []
+        for row in db.get_user_characters(interaction.user.id):
+            name = row["name"]
+            if query and query not in name.casefold():
+                continue
+            choices.append(app_commands.Choice(name=name[:100], value=name[:100]))
+            if len(choices) >= 25:
+                break
+        return choices
+
+    async def _selectable_character_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        query = (current or "").strip().casefold()
+        choices: list[app_commands.Choice[str]] = []
+        seen_names: set[str] = set()
+        for row in list(db.get_user_characters(interaction.user.id)) + list(db.get_public_characters(limit=50)):
+            name = row["name"]
+            key = name.casefold()
+            if key in seen_names or (query and query not in key):
+                continue
+            seen_names.add(key)
+            tag = "내 캐릭터" if row["owner_id"] == interaction.user.id else "공개"
+            choices.append(app_commands.Choice(name=f"{name[:85]} ({tag})"[:100], value=name[:100]))
+            if len(choices) >= 25:
+                break
+        return choices
+
+    @edit.autocomplete("target_name")
+    async def edit_target_autocomplete(self, interaction: discord.Interaction, current: str):
+        return await self._owned_character_autocomplete(interaction, current)
+
     @character.command(name="select", description="대화할 캐릭터를 선택합니다.")
     @app_commands.describe(name="캐릭터 이름", owner_id="공개 캐릭터 소유자 ID 또는 멘션 (필요 시 입력)")
     async def select(self, interaction, name: str, owner_id: str = ""):
@@ -522,14 +558,16 @@ class Character(commands.Cog):
         if owner_id_int is not None:
             character = db.get_character_by_name(owner_id_int, name)
         else:
-            public_characters = db.get_public_character_by_name(name)
-            if len(public_characters) == 1:
-                character = public_characters[0]
-            elif len(public_characters) > 1:
-                await interaction.response.send_message("같은 이름의 공개 캐릭터가 여러 개 있습니다. owner_id를 함께 입력해 주세요.", ephemeral=True)
-                return
+            own_character = db.get_character_by_name(interaction.user.id, name)
+            if own_character:
+                character = own_character
             else:
-                character = db.get_character_by_name(interaction.user.id, name)
+                public_characters = db.get_public_character_by_name(name)
+                if len(public_characters) == 1:
+                    character = public_characters[0]
+                elif len(public_characters) > 1:
+                    await interaction.response.send_message("같은 이름의 공개 캐릭터가 여러 개 있습니다. owner_id를 함께 입력해 주세요.", ephemeral=True)
+                    return
 
         if not character or (character['is_public'] == 0 and character['owner_id'] != interaction.user.id):
             await interaction.response.send_message("캐릭터를 찾을 수 없습니다. 공개 캐릭터는 `/character public`에서 확인하세요.", ephemeral=True)
@@ -537,6 +575,10 @@ class Character(commands.Cog):
 
         db.set_selected_character(interaction.user.id, character['id'])
         await interaction.response.send_message(f"✅ 현재 캐릭터를 **{character['name']}**(으)로 선택했습니다.")
+
+    @select.autocomplete("name")
+    async def select_name_autocomplete(self, interaction: discord.Interaction, current: str):
+        return await self._selectable_character_autocomplete(interaction, current)
 
     @character.command(name="delete", description="캐릭터를 삭제합니다.")
     async def delete(self, interaction, name: str):
@@ -566,6 +608,10 @@ class Character(commands.Cog):
             return
 
         await interaction.followup.send(f"🗑️ **{name}** 캐릭터를 삭제했습니다.", ephemeral=True)
+
+    @delete.autocomplete("name")
+    async def delete_name_autocomplete(self, interaction: discord.Interaction, current: str):
+        return await self._owned_character_autocomplete(interaction, current)
 
 
 async def setup(bot): await bot.add_cog(Character(bot))

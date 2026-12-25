@@ -41,6 +41,7 @@ from services.mood import MoodService
 from services.prompt_builder import build_prompt
 from services.summarizer import extract_memory
 from services.web_search import (
+    _user_text,
     contextualize_search_query,
     extract_webpage_urls,
     fetch_webpage_contexts,
@@ -672,17 +673,19 @@ async def generate_response(
     char_name = character.get("name", "플레타")
     # 컨텍스트 제한: 유저 입력 길이 상한 적용
     original_message = (message or "").strip()[:MAX_USER_INPUT_CHARS]
+    user_utterance = _user_text(original_message)
 
     # 프롬프트 차단: 도배/탈옥/보안 우회 시도시 LLM 호출 및 히스토리 저장을 원천 차단
-    if check_prompt_safety(original_message):
+    if check_prompt_safety(original_message) or (user_utterance and check_prompt_safety(user_utterance)):
         log.warning("차단된 악성/도배 프롬프트 (user=%s): %s", user_id, original_message[:100])
         refusal = get_safe_refusal(char_name)
         return refusal, {"level_changed": False, "character_name": char_name, "avatar": character.get("avatar")}
 
-    if memory := extract_memory(original_message):
-        save_memory(user_id, character["id"], memory)
-    else:
-        remember_message(user_id, character["id"], original_message)
+    if user_utterance:
+        if memory := extract_memory(user_utterance):
+            await asyncio.to_thread(save_memory, user_id, character["id"], memory)
+        else:
+            await asyncio.to_thread(remember_message, user_id, character["id"], user_utterance)
 
     # 장기 대화는 자동 요약하여 컨텍스트 창을 유지 (임계치 미만이면 즉시 반환)
     await asyncio.to_thread(_summarize_conversation, user_id, character["id"])
@@ -693,7 +696,7 @@ async def generate_response(
     recent_rows: list | None = None
     if not yt_urls and looks_like_video_followup(original_message):
         try:
-            fetched = db.get_conversation(user_id, character["id"], 6)
+            fetched = await asyncio.to_thread(db.get_conversation, user_id, character["id"], 6)
             if isinstance(fetched, (list, tuple)):
                 recent_rows = list(fetched)
                 for row in reversed(recent_rows):
@@ -744,7 +747,7 @@ async def generate_response(
         if looks_like_search_followup(original_message):
             if recent_rows is None:
                 try:
-                    fetched = db.get_conversation(user_id, character["id"], 6)
+                    fetched = await asyncio.to_thread(db.get_conversation, user_id, character["id"], 6)
                     if isinstance(fetched, (list, tuple)):
                         recent_rows = list(fetched)
                 except Exception:
@@ -782,9 +785,10 @@ async def generate_response(
     # --- 호감도 평가: AI 감정 분석을 본 응답 생성과 병렬 실행 (응답 지연 없음) ---
     can_evaluate = AffectionService.check_cooldown(user_id, character["id"])
     # 비용/토큰 절감을 위해 AI 평가는 25% 확률로만 수행하고, 나머지는 키워드 평가로 대체합니다.
-    use_ai_eval = can_evaluate and random.random() < 0.25
+    eval_text = user_utterance or ""
+    use_ai_eval = can_evaluate and bool(eval_text) and random.random() < 0.25
 
-    eval_coro = asyncio.to_thread(_ai_affection_delta, user_id, character, original_message) if use_ai_eval else None
+    eval_coro = asyncio.to_thread(_ai_affection_delta, user_id, character, eval_text) if use_ai_eval else None
     prompt_kwargs: dict[str, object] = {}
     if youtube_context:
         prompt_kwargs["youtube_context"] = youtube_context
@@ -825,20 +829,23 @@ async def generate_response(
         if ai_delta is not None:
             delta = ai_delta
             reasons = [f"AI 감정 평가 ({ai_delta:+d})"]
-        else:
-            delta = AffectionService.evaluate_keywords(user_id, character["id"], original_message)
+        elif eval_text:
+            delta = AffectionService.evaluate_keywords(user_id, character["id"], eval_text)
             reasons = [f"키워드 평가 ({delta:+d})"]
-        if AffectionService.is_first_greeting_today(user_id, character["id"]):
+        else:
+            delta = 0
+            reasons = ["반응 평가"]
+        if await asyncio.to_thread(AffectionService.is_first_greeting_today, user_id, character["id"]):
             delta += 2
             reasons.append("오늘의 첫 인사 (+2)")
     else:
         delta, reasons = 0, ["도배 방지 쿨다운"]
-    affection_result = AffectionService.apply_delta(user_id, character["id"], delta, reasons)
+    affection_result = await asyncio.to_thread(AffectionService.apply_delta, user_id, character["id"], delta, reasons)
     mood_result = await asyncio.to_thread(
         MoodService.update_from_interaction,
         user_id,
         character["id"],
-        original_message,
+        eval_text,
         delta,
         affection_result.get("new_value", 0),
     )
@@ -850,9 +857,13 @@ async def generate_response(
         saved_user_message = f"{saved_user_message}\n[참조 유튜브: {yt_urls[0]}]"
     if page_urls and page_urls[0] not in original_message and not extract_webpage_urls(original_message):
         saved_user_message = f"{saved_user_message}\n[참조 링크: {page_urls[0]}]"
-    db.add_conversation(user_id, character["id"], "user", saved_user_message)
-    # 레벨 알림/검색 링크가 히스토리에 저장되면 AI가 자기 말로 착각하므로 순수 응답만 저장
-    db.add_conversation(user_id, character["id"], "assistant", response)
+
+    def _save_turn():
+        db.add_conversation(user_id, character["id"], "user", saved_user_message)
+        # 레벨 알림/검색 링크가 히스토리에 저장되면 AI가 자기 말로 착각하므로 순수 응답만 저장
+        db.add_conversation(user_id, character["id"], "assistant", response)
+
+    await asyncio.to_thread(_save_turn)
     # 레벨 알림은 텍스트 대신 Components V2 상황 카드(events.py)로 전송되므로 결과를 그대로 반환
     affection_result["character_name"] = character["name"]
     affection_result["avatar"] = character["avatar"]

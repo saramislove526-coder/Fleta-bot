@@ -356,6 +356,12 @@ def needs_search(text: str) -> bool:
         return True
     if re.search(r"[가-힣a-z0-9]{2,}(?:에 대해|에 대해서)\s*(?:알려|설명|정리)", normalized):
         return True
+    reply_body = _extract_reply_text(text)
+    if reply_body and re.search(r"(?:진짜야|진짜임|실화야|사실이야|맞아|맞는\s*(?:말|얘기)|확실해)", normalized):
+        reply_lower = re.sub(r"\s+", " ", reply_body).strip().casefold()
+        if reply_lower and not _SMALL_TALK.match(reply_lower) and not _PERSONAL_START.match(reply_lower):
+            if needs_search(reply_body) or len(reply_lower) >= 6:
+                return True
     return False
 
 
@@ -984,15 +990,26 @@ def _search_wikipedia(query: str, lang: str = "ko") -> list[dict[str, object]]:
                 haystack = f"{title} {extract[:250]}".casefold()
                 if term_tokens and not any(tok in haystack for tok in term_tokens):
                     continue
-                title_bonus = 0.12 if any(tok in title.casefold() for tok in term_tokens) else 0.0
+                exact_match = title.casefold().strip() == search_term.casefold().strip()
+                paren_match = re.search(r"\(([^)]+)\)", title)
+                disambig_penalty = 0.0
+                if paren_match:
+                    paren_words = [w.casefold() for w in re.findall(r"[가-힣a-z0-9]{2,}", paren_match.group(1))]
+                    if paren_words and not any(w in query.casefold() for w in paren_words):
+                        # 정확 일치 문서가 이미 있으면 엉뚱한 동음이의(미사일/군함 등) 스킵
+                        if any(it.get("exact_match") for it in out):
+                            continue
+                        disambig_penalty = 0.22
+                title_bonus = 0.20 if exact_match else (0.12 if any(tok in title.casefold() for tok in term_tokens) else 0.0)
                 seen_urls.add(url)
                 out.append({
                     "url": url,
                     "title": f"{title} ({lang.upper()} 위키백과)",
                     "snippet": extract[:700],
-                    "score": min(0.92, max(0.42, 0.74 - idx * 0.08 + title_bonus)),
+                    "score": min(0.95, max(0.32, 0.74 - idx * 0.08 + title_bonus - disambig_penalty)),
                     "published_at": "",
                     "engine": f"Wikipedia({lang})",
+                    "exact_match": exact_match,
                 })
             if out:
                 break

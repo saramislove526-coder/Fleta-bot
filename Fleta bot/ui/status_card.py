@@ -1,6 +1,18 @@
+from urllib.parse import urlparse
+
 import discord
 
 from utils.embeds import affection_bar
+
+
+def _is_valid_http_url(url: str | None) -> bool:
+    if not url:
+        return False
+    try:
+        parsed = urlparse(str(url).strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except (ValueError, TypeError):
+        return False
 
 
 def build_affection_card(result: dict) -> discord.ui.LayoutView:
@@ -24,11 +36,11 @@ def build_affection_card(result: dict) -> discord.ui.LayoutView:
         f"{mood_suffix}"
     )
 
-    avatar = result.get("avatar") or None
-    if avatar:
+    avatar = str(result.get("avatar") or "").strip()
+    if _is_valid_http_url(avatar):
         top = discord.ui.Section(header, change, accessory=discord.ui.Thumbnail(avatar))
     else:
-        top = [header, change]  # 아바타가 없으면 섹션 없이 텍스트 직접 배치
+        top = [header, change]  # 아바타가 없거나 잘못된 URL이면 섹션 없이 텍스트 직접 배치
 
     reasons = result.get("reasons") or []
     reason_text = "\n".join(f"- {reason}" for reason in reasons) or "- 자연스러운 대화의 흐름"

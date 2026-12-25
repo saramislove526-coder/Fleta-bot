@@ -45,6 +45,7 @@ class Help(commands.Cog):
             name="🛠️ 유틸리티",
             value=(
                 "`/search` - 실시간 웹·뉴스·날씨·환율 및 심층 검토 검색\n"
+                "`/alarm list|add|cancel` - 알람 목록·설정·취소\n"
                 "`/summarize` - 채널 대화 AI 요약\n"
                 "`/translate` - 텍스트 번역 (6개 언어)\n"
                 "`/calc` - 수학 계산기\n"
