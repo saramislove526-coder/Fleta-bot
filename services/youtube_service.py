@@ -388,36 +388,51 @@ def fetch_youtube_video(url: str) -> YouTubeVideoInfo | None:
                 except (httpx.HTTPError, ValueError) as err:
                     log.debug("YouTube innertube player error (%s): %s", video_id, err)
 
-            active_data = android_data or player_data
+            candidates = [d for d in (android_data, player_data) if isinstance(d, dict)]
+            ok_candidates = [
+                d for d in candidates
+                if d.get("playabilityStatus", {}).get("status") == "OK" or bool(d.get("videoDetails"))
+            ]
+            active_data = ok_candidates[0] if ok_candidates else (candidates[0] if candidates else None)
+
             if isinstance(active_data, dict):
                 playability = active_data.get("playabilityStatus", {})
-                if playability.get("status") in ("ERROR", "LOGIN_REQUIRED", "UNPLAYABLE"):
+                if not ok_candidates and playability.get("status") in ("ERROR", "LOGIN_REQUIRED", "UNPLAYABLE"):
                     unavailable_reason = _clean_text(playability.get("reason") or playability.get("status"))
 
-                vd = active_data.get("videoDetails") or (player_data or {}).get("videoDetails") or {}
-                title = _clean_text(vd.get("title") or "")
-                author = _clean_text(vd.get("author") or "")
-                description = _clean_text(vd.get("shortDescription") or "")
-                is_live = bool(vd.get("isLiveContent"))
+                merged_vd: dict = {}
+                for cand in reversed(ok_candidates or [active_data]):
+                    vd_part = cand.get("videoDetails")
+                    if isinstance(vd_part, dict):
+                        merged_vd.update({k: v for k, v in vd_part.items() if v not in (None, "")})
+
+                title = _clean_text(merged_vd.get("title") or "")
+                author = _clean_text(merged_vd.get("author") or "")
+                description = _clean_text(merged_vd.get("shortDescription") or "")
+                is_live = bool(merged_vd.get("isLiveContent"))
                 try:
-                    duration_seconds = int(vd.get("lengthSeconds") or 0)
+                    duration_seconds = int(merged_vd.get("lengthSeconds") or 0)
                 except (ValueError, TypeError):
                     duration_seconds = 0
 
-                tracks = (
-                    active_data.get("captions", {})
-                    .get("playerCaptionsTracklistRenderer", {})
-                    .get("captionTracks", [])
-                )
-                track = _pick_caption_track(tracks)
-                if track and isinstance(track.get("baseUrl"), str) and _is_allowed_caption_url(track["baseUrl"]):
-                    transcript_language = str(track.get("languageCode") or "")
-                    try:
-                        cap_resp = client.get(track["baseUrl"])
-                        if cap_resp.is_success and cap_resp.text.strip():
-                            transcript = _clean_text(_parse_caption_body(cap_resp.text))
-                    except httpx.HTTPError as err:
-                        log.debug("YouTube caption fetch error (%s): %s", video_id, err)
+                for cand in (ok_candidates or [active_data]):
+                    tracks = (
+                        cand.get("captions", {})
+                        .get("playerCaptionsTracklistRenderer", {})
+                        .get("captionTracks", [])
+                    )
+                    track = _pick_caption_track(tracks)
+                    if track and isinstance(track.get("baseUrl"), str) and _is_allowed_caption_url(track["baseUrl"]):
+                        try:
+                            cap_resp = client.get(track["baseUrl"])
+                            if cap_resp.is_success and cap_resp.text.strip():
+                                parsed_transcript = _clean_text(_parse_caption_body(cap_resp.text))
+                                if parsed_transcript:
+                                    transcript = parsed_transcript
+                                    transcript_language = str(track.get("languageCode") or "")
+                                    break
+                        except httpx.HTTPError as err:
+                            log.debug("YouTube caption fetch error (%s): %s", video_id, err)
 
             # 메타데이터가 비어 있으면 oEmbed 폴백
             if not title:

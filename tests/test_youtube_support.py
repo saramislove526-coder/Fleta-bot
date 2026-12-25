@@ -109,6 +109,31 @@ class YouTubeExtractionAndParsingTests(unittest.TestCase):
         self.assertIn("자막 없는 뮤비", ctx)
         self.assertEqual(imgs, ["https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"])
 
+    def test_watch_fallback_preserved_when_innertube_login_required(self):
+        watch_payload = (
+            '{"playabilityStatus":{"status":"OK"},'
+            '"videoDetails":{"title":"파이썬 강의","author":"개발자","lengthSeconds":"756","shortDescription":"상세 설명입니다."}}'
+        )
+        watch_resp = MagicMock(
+            is_success=True,
+            text=f'<script>ytcfg.set({{"INNERTUBE_API_KEY":"KEY"}});var ytInitialPlayerResponse = {watch_payload};</script>',
+        )
+        innertube_resp = MagicMock(is_success=True)
+        innertube_resp.json.return_value = {"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in"}}
+        mock_client = MagicMock()
+        mock_client.get.return_value = watch_resp
+        mock_client.post.return_value = innertube_resp
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_client
+
+        with patch.object(youtube_service.httpx, "Client", return_value=mock_cm):
+            info = youtube_service.fetch_youtube_video("https://www.youtube.com/watch?v=uYjY632zt1s")
+
+        self.assertEqual(info.title, "파이썬 강의")
+        self.assertEqual(info.duration_seconds, 756)
+        self.assertEqual(info.description, "상세 설명입니다.")
+        self.assertEqual(info.unavailable_reason, "")
+
 
 class YouTubeDiscordAndAIWiringTests(unittest.IsolatedAsyncioTestCase):
     async def test_reply_with_mention_to_uncached_youtube_message_passes_youtube_urls(self):
