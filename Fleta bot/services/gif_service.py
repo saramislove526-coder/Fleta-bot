@@ -35,7 +35,7 @@ def search_gif(query: str, limit: int = 20) -> str | None:
         return None
 
     # 1. Klipy 공식 Search API 호출
-    api_key = KLIPY_API_KEY or "pmpZyPifwSulBfELHCbpaOllUfgsjqt9yeImc2XWIcHSWjnAUBw9oueRf4kD5r25"
+    api_key = KLIPY_API_KEY
     api_url = f"https://api.klipy.com/api/v1/{api_key}/gifs/search?q={quote(clean_q)}&limit={limit}"
     try:
         with httpx.Client(headers=HEADERS, timeout=6.0) as client:
