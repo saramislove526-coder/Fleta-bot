@@ -66,6 +66,12 @@ def _user_text(text: str) -> str:
     return " ".join(lines)
 
 
+def has_explicit_search_cue(text: str) -> bool:
+    """사용자가 명시적으로 웹 검색/최신 뉴스/날씨 등을 요청했는지 확인한다."""
+    normalized = re.sub(r"\s+", " ", _user_text(text)).casefold()
+    return bool(normalized) and any(term in normalized for term in _EXPLICIT_TERMS)
+
+
 def needs_search(text: str) -> bool:
     """이 메시지를 검색해야 하는지 판단합니다. True면 검색하고, 답변 온도도 낮추고, 답변 후 숫자 검증까지 합니다."""
     normalized = re.sub(r"\s+", " ", _user_text(text)).casefold()
@@ -87,8 +93,8 @@ def needs_search(text: str) -> bool:
 
 
 def prepare_search_query(text: str) -> str:
-    """검색어를 다듬습니다. 멘션, "플레타야/저기/혹시" 같은 부르는 말, 디스코드 부가 줄을 지웁니다."""
-    query = re.sub(r"<@!?\d+>|<@&\d+>|@everyone|@here", " ", _user_text(text))
+    """검색어를 다듬습니다. 멘션, URL, "플레타야/저기/혹시" 같은 부르는 말, 디스코드 부가 줄을 지웁니다."""
+    query = re.sub(r"<@!?\d+>|<@&\d+>|@everyone|@here|https?://\S+", " ", _user_text(text))
     query = re.sub(r"^(?:(?:플레타|플레타야|야야|저기|혹시)[,!\s]+)+", "", query.strip(), flags=re.IGNORECASE)
     query = re.sub(r"\s+", " ", query).strip()
     return query[:240]

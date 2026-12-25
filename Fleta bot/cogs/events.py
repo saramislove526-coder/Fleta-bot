@@ -28,6 +28,7 @@ from services.intents import (
 )
 from cogs.alarms import describe_alarm
 from services.gif_service import extract_gif_query, search_gif
+from services.youtube_service import extract_youtube_urls_from_message
 from ui.status_card import build_affection_card
 from utils.helpers import check_prompt_safety, filter_spam_response, get_safe_refusal, sanitize_mentions
 
@@ -122,16 +123,23 @@ class Events(commands.Cog):
             log.info("Sent idle topic starter to channel %s", channel_id)
             return
 
-    async def _is_reply_to_bot(self, message: discord.Message) -> bool:
-        if not message.reference or not message.reference.message_id:
-            return False
-        referenced = message.reference.resolved
+    async def _resolve_referenced_message(self, message: discord.Message) -> discord.Message | None:
+        reference = getattr(message, "reference", None)
+        if not reference or not getattr(reference, "message_id", None):
+            return None
+        referenced = getattr(reference, "resolved", None)
+        if isinstance(referenced, discord.Message):
+            return referenced
         try:
-            if not isinstance(referenced, discord.Message):
-                referenced = await message.channel.fetch_message(message.reference.message_id)
-            return referenced.author.id == self.bot.user.id
+            return await message.channel.fetch_message(reference.message_id)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+
+    async def _is_reply_to_bot(self, message: discord.Message) -> bool:
+        referenced = await self._resolve_referenced_message(message)
+        if referenced is None or not self.bot.user:
             return False
+        return referenced.author.id == self.bot.user.id
 
     @staticmethod
     def _image_urls(message: discord.Message) -> list[str]:
@@ -214,10 +222,13 @@ class Events(commands.Cog):
         )
         # 멘션/트리거로 이미 응답할 메시지가 아니라면 답글 여부(API fetch)만 확인
         is_reply = False
+        referenced_msg: discord.Message | None = None
         if message.guild is not None and not (is_mentioned or triggered):
             is_reply = await self._is_reply_to_bot(message)
             if message.author.id in self.processing_users:
                 return
+            if is_reply:
+                referenced_msg = await self._resolve_referenced_message(message)
 
         # DM은 1:1 대화이므로 항상 응답.
         # 서버에서는 멘션(@플레타), 답장(Reply), 트리거("플레타 ...")일 때만 명확히 응답.
@@ -229,6 +240,12 @@ class Events(commands.Cog):
 
         if not should_respond:
             return
+
+        # 답장 대상 메시지 조회 (다른 유저의 유튜브 링크/메시지에 답장+멘션한 경우 포함)
+        if referenced_msg is None and getattr(message, "reference", None) is not None:
+            referenced_msg = await self._resolve_referenced_message(message)
+            if message.author.id in self.processing_users:
+                return
 
         # 멘션 문자열 제거
         prompt = content
@@ -257,18 +274,34 @@ class Events(commands.Cog):
         # 컨텍스트 제한: 유저 입력 길이 상한 적용
         prompt = prompt[:MAX_USER_INPUT_CHARS]
 
-        # 답장 대상 메시지 내용을 컨텍스트로 제공 (캐시에 있을 때만, 추가 API 호출 없음)
-        resolved_ref = message.reference.resolved if message.reference else None
-        if isinstance(resolved_ref, discord.Message) and resolved_ref.content:
-            ref_author = resolved_ref.author.display_name if resolved_ref.author else "알 수 없음"
-            reply_context = f"[답장한 메시지 - {ref_author}]: {resolved_ref.content[:150]}"
-            prompt = f"{reply_context}\n{prompt}" if prompt else reply_context
+        # 답장 대상 메시지 및 현재 메시지에서 유튜브 링크 추출 (원본 자르기 전에 추출)
+        youtube_urls = list(dict.fromkeys(
+            extract_youtube_urls_from_message(message) + extract_youtube_urls_from_message(referenced_msg)
+        ))[:2]
+
+        # 답장 대상 메시지 내용을 컨텍스트로 제공
+        resolved_ref = referenced_msg if referenced_msg is not None else (
+            message.reference.resolved if getattr(message, "reference", None) else None
+        )
+        if resolved_ref is not None:
+            ref_parts = []
+            if getattr(resolved_ref, "content", None):
+                ref_parts.append(resolved_ref.content[:350])
+            for emb in getattr(resolved_ref, "embeds", None) or []:
+                emb_url = getattr(emb, "url", None)
+                if emb_url and emb_url not in (getattr(resolved_ref, "content", "") or ""):
+                    ref_parts.append(str(emb_url))
+            ref_body = " ".join(ref_parts).strip()
+            if ref_body:
+                ref_author = resolved_ref.author.display_name if getattr(resolved_ref, "author", None) else "알 수 없음"
+                reply_context = f"[답장한 메시지 - {ref_author}]: {ref_body[:400]}"
+                prompt = f"{reply_context}\n{prompt}" if prompt else reply_context
 
         image_urls = self._image_urls(message)
         prompt = self._message_context(message, prompt)
         if not prompt:
             prompt = "The user called your name without adding a new topic. Continue the most recent conversation naturally."
-        prompt = prompt[:MAX_USER_INPUT_CHARS + 200]
+        prompt = prompt[:MAX_USER_INPUT_CHARS + 450]
 
         # 만료된 세션 및 오래된 쿨다운 기록 주기적 정리
         now = time.monotonic()
@@ -299,7 +332,14 @@ class Events(commands.Cog):
         self.user_cooldowns[message.author.id] = now
         try:
             async with message.channel.typing():
-                gen_coro = generate_response(message.author.id, message.guild.id if message.guild else None, prompt, image_urls)
+                gen_kwargs = {"youtube_urls": youtube_urls} if youtube_urls else {}
+                gen_coro = generate_response(
+                    message.author.id,
+                    message.guild.id if message.guild else None,
+                    prompt,
+                    image_urls,
+                    **gen_kwargs,
+                )
                 coros = [gen_coro]
                 if intent_coro:
                     coros.append(intent_coro)

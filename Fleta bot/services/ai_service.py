@@ -38,7 +38,12 @@ from services.memory import remember_message, save_memory
 from services.mood import MoodService
 from services.prompt_builder import build_prompt
 from services.summarizer import extract_memory
-from services.web_search import needs_search, search_web
+from services.web_search import has_explicit_search_cue, needs_search, search_web
+from services.youtube_service import (
+    extract_youtube_urls,
+    fetch_youtube_contexts,
+    looks_like_video_followup,
+)
 from utils.helpers import check_prompt_safety, get_safe_refusal, sanitize_mentions
 
 
@@ -538,14 +543,21 @@ def _revise_with_evidence(draft: str, evidence: str, question: str, unsupported:
     return _request_generation(messages, max_tokens=MAX_RESPONSE_TOKENS, temperature=0.0)
 
 
-def _verify_answer(answer: str, evidence: str | None, question: str, factual: bool) -> tuple[str, str]:
+def _verify_answer(
+    answer: str,
+    evidence: str | None,
+    question: str,
+    factual: bool,
+    extra_evidence: str | None = None,
+) -> tuple[str, str]:
     """생성된 답변을 검증해서 (최종 답변, 사용자에게 덧붙일 안내)를 돌려줍니다.
 
     검색 자료가 있으면 답변 속 연도·날짜·수치를 자료와 대조하고, 근거 없는 게 있을 때만
     한 번 고쳐 씁니다. 대부분의 답변은 추가 호출 없이 그대로 통과해서 속도가 유지됩니다.
     """
     if evidence:
-        unsupported = find_unsupported_claims(answer, f"{evidence}\n{question}")
+        combined_evidence = f"{evidence}\n{extra_evidence}\n{question}" if extra_evidence else f"{evidence}\n{question}"
+        unsupported = find_unsupported_claims(answer, combined_evidence)
         if not unsupported:
             return answer, ""
         log.info("근거 없는 수치 발견, 답변 보정: %s", unsupported)
@@ -554,7 +566,7 @@ def _verify_answer(answer: str, evidence: str | None, question: str, factual: bo
         except Exception as err:
             log.warning("답변 보정 실패, 초안에 안내를 붙임: %s", err)
             return answer, f"※ 다음 내용은 검색 자료에서 확인되지 않았어요: {', '.join(unsupported[:5])}"
-        still = find_unsupported_claims(revised, f"{evidence}\n{question}")
+        still = find_unsupported_claims(revised, combined_evidence)
         note = f"※ 다음 내용은 검색 자료에서 확인되지 않았어요: {', '.join(still[:5])}" if still else ""
         return revised, note
     if factual and extract_claims(answer):
@@ -620,7 +632,13 @@ def _format_response_with_sources(response: str, sources: list[tuple[str, str]],
     return sanitize_mentions(body + suffix)
 
 
-async def generate_response(user_id: int, guild_id: int | None, message: str, image_urls: list[str] | None = None) -> tuple[str, dict]:
+async def generate_response(
+    user_id: int,
+    guild_id: int | None,
+    message: str,
+    image_urls: list[str] | None = None,
+    youtube_urls: list[str] | None = None,
+) -> tuple[str, dict]:
     del guild_id
     character = db.get_selected_character(user_id)
     if not character:
@@ -645,18 +663,50 @@ async def generate_response(user_id: int, guild_id: int | None, message: str, im
     # 장기 대화는 자동 요약하여 컨텍스트 창을 유지 (임계치 미만이면 즉시 반환)
     await asyncio.to_thread(_summarize_conversation, user_id, character["id"])
 
+    # ── 유튜브 영상 조회: 현재 메시지·답장·최근 후속 질문에서 유튜브 링크 감지 ──
+    effective_image_urls = list(image_urls or [])
+    yt_urls = list(dict.fromkeys(list(youtube_urls or []) + extract_youtube_urls(original_message)))[:2]
+    if not yt_urls and looks_like_video_followup(original_message):
+        try:
+            recent_rows = db.get_conversation(user_id, character["id"], 6) or []
+            for row in reversed(recent_rows):
+                row_role = row.get("role") if isinstance(row, dict) else row["role"]
+                if row_role == "user":
+                    content_val = row.get("content") if isinstance(row, dict) else row["content"]
+                    found_in_hist = extract_youtube_urls(content_val or "")
+                    if found_in_hist:
+                        yt_urls = found_in_hist
+                        break
+        except Exception:
+            pass
+
+    youtube_context = None
+    if yt_urls:
+        youtube_context, yt_images = await asyncio.to_thread(
+            fetch_youtube_contexts, yt_urls, original_message, len(effective_image_urls)
+        )
+        for img_url in yt_images:
+            if len(effective_image_urls) >= 3:
+                break
+            if img_url not in effective_image_urls:
+                effective_image_urls.append(img_url)
+
     # ── 정확도 처리 1단계: 사실 질문인지 보고, 필요하면 검색해서 근거를 가져옵니다. ──
-    # 누구/언제/몇 년/원리 같은 사실 질문이나 "검색/최신/뉴스" 같은 말이 있으면 검색합니다. (web_search.py 참고)
+    # 유튜브 영상 질문은 영상 자체 자막/설명을 우선 참고하고, 명시적 웹 검색 요청일 때만 검색합니다.
     sources = []
     search_context = None
-    search_attempted = bool(AUTO_WEB_SEARCH and needs_search(original_message))
+    search_attempted = bool(
+        AUTO_WEB_SEARCH
+        and needs_search(original_message)
+        and (not youtube_context or has_explicit_search_cue(original_message))
+    )
     if search_attempted:
         search_result = await asyncio.to_thread(search_web, original_message)
         if search_result:
             search_context, sources = search_result
 
     # ── 2단계: 사실 질문은 온도를 낮춰서 AI가 말을 지어낼 여지를 줄입니다. 잡담은 원래 온도 그대로입니다. ──
-    temperature = _FACT_TEMPERATURE if search_attempted else min(RESPONSE_TEMPERATURE, _CHAT_TEMPERATURE_CAP)
+    temperature = _FACT_TEMPERATURE if (search_attempted or youtube_context) else min(RESPONSE_TEMPERATURE, _CHAT_TEMPERATURE_CAP)
 
     # --- 호감도 평가: AI 감정 분석을 본 응답 생성과 병렬 실행 (응답 지연 없음) ---
     can_evaluate = AffectionService.check_cooldown(user_id, character["id"])
@@ -664,6 +714,7 @@ async def generate_response(user_id: int, guild_id: int | None, message: str, im
     use_ai_eval = can_evaluate and random.random() < 0.25
 
     eval_coro = asyncio.to_thread(_ai_affection_delta, user_id, character, original_message) if use_ai_eval else None
+    prompt_kwargs = {"youtube_context": youtube_context} if youtube_context else {}
     prompt_messages = await asyncio.to_thread(
         build_prompt,
         user_id,
@@ -671,8 +722,15 @@ async def generate_response(user_id: int, guild_id: int | None, message: str, im
         original_message,
         search_context=search_context,
         search_attempted=search_attempted,
+        **prompt_kwargs,
     )
-    gen_coro = asyncio.to_thread(_request_generation, prompt_messages, image_urls, MAX_RESPONSE_TOKENS, temperature)
+    gen_coro = asyncio.to_thread(
+        _request_generation,
+        prompt_messages,
+        effective_image_urls or None,
+        MAX_RESPONSE_TOKENS,
+        temperature,
+    )
 
     if use_ai_eval:
         response, ai_delta = await asyncio.gather(gen_coro, eval_coro)
@@ -683,8 +741,9 @@ async def generate_response(user_id: int, guild_id: int | None, message: str, im
     # ── 3단계: 답변 속 숫자를 검색 자료와 대조해서, 근거 없는 게 있으면 한 번 고쳐 씁니다. ──
     # 안내 문구(accuracy_note)는 디스코드에만 보여 주고 대화 기록엔 저장하지 않습니다.
     # 기록에 남기면 AI가 다음 답변에서 그 문구를 따라 쓰기 때문입니다.
+    verify_kwargs = {"extra_evidence": youtube_context} if youtube_context else {}
     response, accuracy_note = await asyncio.to_thread(
-        _verify_answer, response, search_context, original_message, search_attempted,
+        _verify_answer, response, search_context, original_message, search_attempted, **verify_kwargs
     )
 
     if can_evaluate:
@@ -711,7 +770,10 @@ async def generate_response(user_id: int, guild_id: int | None, message: str, im
 
     shown = f"{response}\n\n{accuracy_note}" if accuracy_note else response
     full_response = _format_response_with_sources(shown, sources)
-    db.add_conversation(user_id, character["id"], "user", original_message)
+    saved_user_message = original_message
+    if yt_urls and yt_urls[0] not in original_message and not extract_youtube_urls(original_message):
+        saved_user_message = f"{original_message}\n[참조 유튜브: {yt_urls[0]}]"
+    db.add_conversation(user_id, character["id"], "user", saved_user_message)
     # 레벨 알림/검색 링크가 히스토리에 저장되면 AI가 자기 말로 착각하므로 순수 응답만 저장
     db.add_conversation(user_id, character["id"], "assistant", response)
     # 레벨 알림은 텍스트 대신 Components V2 상황 카드(events.py)로 전송되므로 결과를 그대로 반환

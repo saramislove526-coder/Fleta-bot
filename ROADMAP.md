@@ -21,6 +21,7 @@
   - `MoodService` (`services/mood.py`): 추가 LLM 호출 없는 맥락·시간 감쇠 기반 캐릭터 기분 시스템
   - 멀티 프로바이더 무료 우선 AI 폴백 체인 (`Upstage`, `Groq`, `NVIDIA`, `Gemini`, `OpenRouter`, `HuggingFace`, `Ollama` 우선, 유료 `OpenAI` 후순위) + 스레드 안전 라운드로빈/쿨다운 + `httpx.Client` 커넥션 풀
   - Tavily 기반 실시간 웹 검색 + 수치·날짜 근거 검증(`grounding.py`)
+  - 유튜브 영상 인식(`services/youtube_service.py`): 직접 링크·멘션·답장(임베드/미캐시 메시지 포함)에서 제목·설명·자막·썸네일을 무료로 추출해 응답에 반영
 
 > **참고**: `.github/workflows/python-checks.yml`이 루트 파일과 `Fleta bot/` 미러 디렉터리 주요 파일 간 `cmp` 일치를 검사하므로, 구조 정리 전까지는 모든 공유 수정분을 `Fleta bot/`에도 동일하게 동기화합니다.
 

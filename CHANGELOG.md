@@ -2,6 +2,14 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [YouTube Video Support] - 2026-12-25
+
+### Added
+- **유튜브 영상 시청/이해 기능** (`services/youtube_service.py`, `cogs/events.py`, `services/ai_service.py`, `services/prompt_builder.py`, `services/web_search.py`, `cogs/help.py`):
+  - 일반 호출(`플레타 ...`), 멘션(`@플레타 ...`), DM, 그리고 **유튜브 링크가 담긴 다른 사람/봇 메시지에 답장하며 멘션·호출하는 경우**(캐시 미보관 메시지 포함) 모두에서 유튜브 링크(`watch`, `youtu.be`, `shorts`, `live`, `embed`)를 자동 추출합니다.
+  - 무료 공개 YouTube 엔드포인트(Innertube/watch/oEmbed)로 제목, 채널, 영상 길이, 설명, 타임스탬프 자막(한국어 우선)을 추출하고 30분 캐싱하며, 자막이 없거나 시각 질문일 때는 영상 썸네일을 비전 입력으로 함께 전달합니다.
+  - 후속 질문(`"그 영상"`, `"아까 영상"`) 시 최근 대화 기록의 유튜브 링크를 자동 참조하며, 단위 테스트(`tests/test_youtube_support.py`)를 추가했습니다.
+
 ## [Stage 2 ~ 4 & Stage 5 Core] - 2026-12-25
 
 ### Added
