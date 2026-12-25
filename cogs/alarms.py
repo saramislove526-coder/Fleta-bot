@@ -11,6 +11,8 @@ from utils.helpers import sanitize_mentions
 log = logging.getLogger(__name__)
 
 _REPEAT_LABEL = {"daily": "매일", "weekly": "매주"}
+_ALARM_MAX_ATTEMPTS = 3
+_ALARM_RETRY_SECONDS = 60
 
 
 def repeat_label(repeat_seconds: int) -> str:
@@ -142,7 +144,7 @@ class Alarms(commands.Cog):
         alarm_id: int,
         minutes: app_commands.Range[int, 1, 10080] | None = None,
         note: str | None = None,
-        repeat: str = "none",
+        repeat: str | None = None,
     ):
         from services.intents import format_delay
 
@@ -160,13 +162,20 @@ class Alarms(commands.Cog):
             clean_note = sanitize_mentions(" ".join((note or "알람").split())[:100]) or "알람"
         else:
             clean_note = row["note"]
-        repeat_seconds = {"daily": 86400, "weekly": 604800}.get(repeat, 0)
-        if not db.update_alarm(alarm_id, interaction.user.id, new_fire, clean_note, repeat_seconds):
+        if repeat is None:
+            effective_repeat = row["repeat_seconds"] or 0
+        else:
+            effective_repeat = {"daily": 86400, "weekly": 604800}.get(repeat, 0)
+        updated = db.update_alarm(
+            alarm_id, interaction.user.id, new_fire, clean_note,
+            effective_repeat if repeat is not None else None,
+        )
+        if not updated:
             await interaction.response.send_message(
                 "❌ 알람을 수정하지 못했습니다. (이미 지났거나 저장 오류가 있습니다)", ephemeral=True
             )
             return
-        repeat_tag = f" ({repeat_label(repeat_seconds)} 반복)" if repeat_seconds else ""
+        repeat_tag = f" ({repeat_label(effective_repeat)} 반복)" if effective_repeat else ""
         await interaction.response.send_message(
             f"✅ 알람 `#{alarm_id}` 수정 완료! **{format_delay(int(minutes)) if minutes is not None else _format_remaining(row['fire_at'], time.time())}** 뒤로"
             f" \"{clean_note}\"(으)로 알려줍니다.{repeat_tag}",
@@ -214,25 +223,42 @@ class Alarms(commands.Cog):
                 except discord.DiscordException:
                     channel = None
             repeat = alarm["repeat_seconds"] or 0
-
-            # 반복 알람은 다음 주기로 재예약, 1회성은 삭제
-            if repeat > 0:
-                db.reschedule_alarm(alarm["id"], alarm["fire_at"] + repeat)
-            else:
-                db.delete_alarm(alarm["id"])
-
-            if not isinstance(channel, discord.abc.Messageable):
-                log.warning("Alarm channel %s not found, alarm dropped", alarm["channel_id"])
-                continue
             note = sanitize_mentions(alarm["note"] or "알람")
             repeat_tag = f" ({repeat_label(repeat)} 반복)" if repeat in (86400, 604800) else ""
+
+            async def fail(reason: str) -> None:
+                attempts = db.bump_alarm_attempt(alarm["id"], reason)
+                if attempts >= _ALARM_MAX_ATTEMPTS:
+                    db.delete_alarm(alarm["id"])
+                    log.error(
+                        "Alarm #%s dropped after %s attempts in channel %s: %s",
+                        alarm["id"], attempts, alarm["channel_id"], reason,
+                    )
+                else:
+                    db.reschedule_alarm(alarm["id"], time.time() + _ALARM_RETRY_SECONDS)
+                    log.warning(
+                        "Alarm #%s send failed (attempt %s/%s); retrying in %ss",
+                        alarm["id"], attempts, _ALARM_MAX_ATTEMPTS, _ALARM_RETRY_SECONDS,
+                    )
+
+            # 전송 성공 후에만 재예약/삭제한다. 실패 시 최대 3회 재시도.
+            if not isinstance(channel, discord.abc.Messageable):
+                await fail("channel not found")
+                continue
             try:
                 await channel.send(
                     f"⏰ <@{alarm['user_id']}> 알람 시간이에요! **{note}**{repeat_tag}",
                     allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False),
                 )
-            except discord.DiscordException:
+            except discord.DiscordException as err:
                 log.exception("Failed to send alarm to channel %s", alarm["channel_id"])
+                await fail(f"send: {type(err).__name__}: {err}")
+                continue
+            db.reset_alarm_attempts(alarm["id"])
+            if repeat > 0:
+                db.reschedule_alarm(alarm["id"], alarm["fire_at"] + repeat)
+            else:
+                db.delete_alarm(alarm["id"])
 
 
 async def setup(bot):

@@ -1,9 +1,11 @@
+import asyncio
 import time
 from types import SimpleNamespace
 
 import pytest
 
 from database import database as dbmod
+from cogs.moderation import Moderation
 from services.moderation import (
     check_moderation_permissions,
     detect_rule_violation,
@@ -84,6 +86,13 @@ def test_permission_check_allows_only_proper_hierarchy_and_permissions():
     ok, why = check_moderation_permissions(weak, target, bot, "timeout", guild_owner_id=999)
     assert not ok and "권한" in why
 
+    ok, why = check_moderation_permissions(actor, target, bot, "removetimeout", guild_owner_id=999)
+    assert ok, why
+    ok, why = check_moderation_permissions(actor, higher, bot, "removetimeout", guild_owner_id=999)
+    assert not ok and "역할" in why
+    ok, why = check_moderation_permissions(actor, target, lower_bot, "removetimeout", guild_owner_id=999)
+    assert not ok and "봇" in why
+
 
 @pytest.fixture
 def db(tmp_path, monkeypatch):
@@ -134,3 +143,34 @@ def test_moderation_audit_and_review_persistence(db):
     resolved = db.list_moderation_reviews(10, "resolved", 10)[0]
     assert resolved["moderator_id"] == 30
     assert resolved["note"] == "오탐"
+
+
+def test_cog_uses_guild_member_for_bot_rank():
+    actor = _member(1, "mod", [10], ("ban_members", "kick_members", "moderate_members"))
+    bot = _member(2, "bot", [8])
+    target = _member(3, "target", [5])
+    higher = _member(4, "higher", [12])
+    cog = Moderation(SimpleNamespace(user=SimpleNamespace(id=999)))
+    guild = SimpleNamespace(me=bot, owner_id=999)
+    interaction = SimpleNamespace(user=actor, guild=guild)
+
+    ok, why = asyncio.run(cog._check_moderation(interaction, "timeout", target))
+    assert ok, why
+
+    guild.me = _member(5, "lowbot", [3])
+    ok, why = asyncio.run(cog._check_moderation(interaction, "timeout", target))
+    assert not ok and "봇" in why
+
+    ok, why = asyncio.run(cog._check_moderation(interaction, "removetimeout", higher))
+    assert not ok and "역할" in why
+
+
+def test_resolve_review_is_scoped_to_guild(db):
+    review_id = db.add_moderation_review(10, 20, "harassment", "high", "죽어", 100, 200)
+    other_id = db.add_moderation_review(20, 21, "harassment", "high", "죽어", 101, 201)
+
+    assert db.resolve_moderation_review(other_id, 30, "다른 길드", guild_id=10) is False
+    assert db.list_moderation_reviews(20, "open", 10) != []
+    assert db.resolve_moderation_review(review_id, 30, "정상", guild_id=10) is True
+    assert db.resolve_moderation_review(other_id, 30, "정상", guild_id=20) is True
+    assert db.list_moderation_reviews(20, "open", 10) == []

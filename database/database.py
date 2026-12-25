@@ -70,6 +70,7 @@ class Database:
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             channel_id INTEGER NOT NULL, fire_at REAL NOT NULL,
             note TEXT DEFAULT '', repeat_seconds INTEGER DEFAULT 0,
+            attempts INTEGER DEFAULT 0, last_error TEXT DEFAULT '',
             created_at TEXT DEFAULT (datetime('now', 'localtime'))
         );
         CREATE INDEX IF NOT EXISTS idx_conversations_user_char ON conversations(user_id, character_id, id);
@@ -126,6 +127,21 @@ class Database:
 
     def reschedule_alarm(self, alarm_id, fire_at):
         self.cursor.execute("UPDATE alarms SET fire_at = ? WHERE id = ?", (fire_at, alarm_id))
+        self.conn.commit()
+
+    def bump_alarm_attempt(self, alarm_id: int, error: str = "") -> int:
+        """실행 시도 횟수를 늘리고 실패 사유를 남긴 뒤 현재 횟수를 반환한다."""
+        self.cursor.execute(
+            "UPDATE alarms SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+            ((error or "")[:500], alarm_id),
+        )
+        self.conn.commit()
+        self.cursor.execute("SELECT attempts FROM alarms WHERE id = ?", (alarm_id,))
+        row = self.cursor.fetchone()
+        return int(row["attempts"]) if row else 0
+
+    def reset_alarm_attempts(self, alarm_id: int) -> None:
+        self.cursor.execute("UPDATE alarms SET attempts = 0, last_error = '' WHERE id = ?", (alarm_id,))
         self.conn.commit()
 
     def get_user_alarms(self, user_id, channel_id=None):
@@ -344,14 +360,28 @@ class Database:
         )
         return self.cursor.fetchall()
 
-    def resolve_moderation_review(self, review_id: int, moderator_id: int, note: str = "", status: str = "resolved") -> bool:
+    def resolve_moderation_review(
+        self,
+        review_id: int,
+        moderator_id: int,
+        note: str = "",
+        status: str = "resolved",
+        guild_id: int | None = None,
+    ) -> bool:
+        query = (
+            "UPDATE moderation_reviews SET moderator_id = ?, note = ?, status = ?, "
+            "resolved_at = datetime('now', 'localtime') WHERE "
+        )
+        params: list[object] = [moderator_id, (note or "")[:1000], status]
+        if guild_id is None:
+            query += "id = ? AND status = 'open'"
+            params.append(review_id)
+        else:
+            query += "guild_id = ? AND id = ? AND status = 'open'"
+            params.extend([guild_id, review_id])
         with self.conn:
-            cur = self.conn.execute(
-                "UPDATE moderation_reviews SET moderator_id = ?, note = ?, status = ?, resolved_at = datetime('now', 'localtime') "
-                "WHERE id = ? AND status = 'open'",
-                (moderator_id, (note or "")[:1000], status, review_id),
-            )
-            return cur.rowcount > 0
+            cur = self.conn.execute(query, params)
+        return cur.rowcount > 0
 
     def _migrate_schema(self):
         self.cursor.execute("PRAGMA table_info(characters)")
@@ -363,6 +393,12 @@ class Database:
         alarm_columns = [row[1] for row in self.cursor.fetchall()]
         if alarm_columns and "repeat_seconds" not in alarm_columns:
             self.cursor.execute("ALTER TABLE alarms ADD COLUMN repeat_seconds INTEGER DEFAULT 0")
+            self.conn.commit()
+        if alarm_columns and "attempts" not in alarm_columns:
+            self.cursor.execute("ALTER TABLE alarms ADD COLUMN attempts INTEGER DEFAULT 0")
+            self.conn.commit()
+        if alarm_columns and "last_error" not in alarm_columns:
+            self.cursor.execute("ALTER TABLE alarms ADD COLUMN last_error TEXT DEFAULT ''")
             self.conn.commit()
         self.cursor.execute("PRAGMA table_info(memories)")
         memory_columns = [row[1] for row in self.cursor.fetchall()]

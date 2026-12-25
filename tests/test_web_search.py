@@ -218,6 +218,14 @@ class WebpageReaderAndGroundingTests(unittest.TestCase):
         )
         self.assertEqual(web_search.extract_webpage_urls(text), ["https://news.example.com/world/123"])
 
+    def test_details_blocks_numeric_ip_and_rebinding(self):
+        private = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+        with patch.object(web_search.socket, "getaddrinfo", return_value=private):
+            numeric = web_search.fetch_webpage_details(["http://2130706433/"])[0]
+            rebind = web_search.fetch_webpage_details(["https://rebind.example.com/"])[0]
+        self.assertEqual(numeric["error"], "private_network")
+        self.assertEqual(rebind["error"], "private_network")
+
     def test_blocks_private_dns_and_parses_public_html(self):
         with patch.object(
             web_search.socket,

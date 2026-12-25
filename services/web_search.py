@@ -1385,7 +1385,7 @@ def fetch_webpage_details(urls: list[str], limit: int = 2) -> list[dict]:
         current = url
         result: dict | None = None
         for _hop in range(4):
-            if not _public_url(current):
+            if not _is_safe_public_host(current):
                 result = _page_error(url, "private_network", final_url=current)
                 break
             if not _is_readable_webpage_url(current):

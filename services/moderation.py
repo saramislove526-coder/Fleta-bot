@@ -155,7 +155,7 @@ def check_moderation_permissions(
     if not _permission(actor, required):
         return False, f"운영자에게 `{required}` 권한이 없습니다."
 
-    if action in ("warn", "unban", "removetimeout"):
+    if action in ("warn", "unban"):
         return True, ""
 
     if target is None or bot is None:

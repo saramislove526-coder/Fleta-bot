@@ -104,6 +104,32 @@ class Moderation(commands.Cog):
         except discord.DiscordException:
             return None
 
+    async def _bot_member(self, interaction: discord.Interaction) -> discord.Member | None:
+        guild = interaction.guild
+        if guild is None:
+            return None
+        member = guild.me
+        if member is not None:
+            return member
+        try:
+            return await guild.fetch_member(self.bot.user.id)
+        except discord.DiscordException:
+            return None
+
+    async def _check_moderation(
+        self, interaction: discord.Interaction, action: str, member: discord.Member | None = None
+    ) -> tuple[bool, str]:
+        bot_member = await self._bot_member(interaction)
+        if bot_member is None:
+            return False, "봇의 서버 멤버 정보를 확인할 수 없습니다."
+        return check_moderation_permissions(
+            interaction.user,
+            member,
+            bot_member,
+            action,
+            interaction.guild.owner_id if interaction.guild else None,
+        )
+
     async def _run_sanction(
         self,
         interaction: discord.Interaction,
@@ -114,9 +140,7 @@ class Moderation(commands.Cog):
         minutes: int | None = None,
         delete_days: int = 0,
     ) -> None:
-        ok, reason_denied = check_moderation_permissions(
-            interaction.user, member, self.bot.user, action, interaction.guild.owner_id if interaction.guild else None
-        )
+        ok, reason_denied = await self._check_moderation(interaction, action, member)
         if not ok:
             await interaction.followup.send(f"❌ {reason_denied}", ephemeral=True)
             return
@@ -155,8 +179,7 @@ class Moderation(commands.Cog):
     @app_commands.describe(user="대상 유저", reason="경고 사유")
     @app_commands.guild_only()
     async def warn(self, interaction: discord.Interaction, user: discord.Member, reason: str):
-        ok, why = check_moderation_permissions(interaction.user, user, self.bot.user, "warn",
-                                              interaction.guild.owner_id if interaction.guild else None)
+        ok, why = await self._check_moderation(interaction, "warn", user)
         if not ok:
             await interaction.response.send_message(f"❌ {why}", ephemeral=True)
             return
@@ -173,8 +196,7 @@ class Moderation(commands.Cog):
         if member is None:
             await interaction.response.send_message("❌ 대상 유저를 서버에서 찾을 수 없습니다.", ephemeral=True)
             return
-        ok, why = check_moderation_permissions(interaction.user, member, self.bot.user, "timeout",
-                                              interaction.guild.owner_id if interaction.guild else None)
+        ok, why = await self._check_moderation(interaction, "timeout", member)
         if not ok:
             await interaction.response.send_message(f"❌ {why}", ephemeral=True)
             return
@@ -197,8 +219,7 @@ class Moderation(commands.Cog):
         if member is None:
             await interaction.response.send_message("❌ 대상 유저를 서버에서 찾을 수 없습니다.", ephemeral=True)
             return
-        ok, why = check_moderation_permissions(interaction.user, member, self.bot.user, "kick",
-                                              interaction.guild.owner_id if interaction.guild else None)
+        ok, why = await self._check_moderation(interaction, "kick", member)
         if not ok:
             await interaction.response.send_message(f"❌ {why}", ephemeral=True)
             return
@@ -222,8 +243,7 @@ class Moderation(commands.Cog):
         if member is None:
             await interaction.response.send_message("❌ 대상 유저를 서버에서 찾을 수 없습니다.", ephemeral=True)
             return
-        ok, why = check_moderation_permissions(interaction.user, member, self.bot.user, "ban",
-                                              interaction.guild.owner_id if interaction.guild else None)
+        ok, why = await self._check_moderation(interaction, "ban", member)
         if not ok:
             await interaction.response.send_message(f"❌ {why}", ephemeral=True)
             return
@@ -245,6 +265,10 @@ class Moderation(commands.Cog):
         if not hasattr(interaction.user, "guild_permissions") or not interaction.user.guild_permissions.ban_members:
             await interaction.response.send_message("❌ 서버 밴 관리 권한이 필요합니다.", ephemeral=True)
             return
+        bot_member = await self._bot_member(interaction)
+        if bot_member is None or not bot_member.guild_permissions.ban_members:
+            await interaction.response.send_message("❌ 봇에 밴 관리 권한이 필요합니다.", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True)
         try:
             await interaction.guild.unban(discord.Object(id=user_id), reason=_clean_reason(reason))
@@ -265,8 +289,7 @@ class Moderation(commands.Cog):
         if member is None:
             await interaction.response.send_message("❌ 대상 유저를 서버에서 찾을 수 없습니다.", ephemeral=True)
             return
-        ok, why = check_moderation_permissions(interaction.user, member, self.bot.user, "removetimeout",
-                                              interaction.guild.owner_id if interaction.guild else None)
+        ok, why = await self._check_moderation(interaction, "removetimeout", member)
         if not ok:
             await interaction.response.send_message(f"❌ {why}", ephemeral=True)
             return
@@ -286,8 +309,13 @@ class Moderation(commands.Cog):
     @app_commands.describe(action_id="기록 ID (/mod audit 에서 확인)", reason="사유")
     @app_commands.guild_only()
     async def undo(self, interaction: discord.Interaction, action_id: int, reason: str):
-        if not hasattr(interaction.user, "guild_permissions") or not interaction.user.guild_permissions.ban_members:
+        actor = interaction.user
+        if not hasattr(actor, "guild_permissions") or not actor.guild_permissions.ban_members:
             await interaction.response.send_message("❌ 서버 밴 관리 권한이 필요합니다.", ephemeral=True)
+            return
+        bot_member = await self._bot_member(interaction)
+        if bot_member is None:
+            await interaction.response.send_message("❌ 봇의 서버 멤버 정보를 확인할 수 없습니다.", ephemeral=True)
             return
         row = db.get_moderation_action(action_id)
         if not row or row["guild_id"] != interaction.guild.id:
@@ -295,19 +323,34 @@ class Moderation(commands.Cog):
             return
         action = row["action"]
         target_id = row["user_id"]
+        member = None
+        if action == "ban":
+            if not bot_member.guild_permissions.ban_members:
+                await interaction.response.send_message("❌ 봇에 밴 관리 권한이 필요합니다.", ephemeral=True)
+                return
+        elif action in ("timeout", "removetimeout"):
+            member = interaction.guild.get_member(target_id) or await interaction.guild.fetch_member(target_id)
+            if member is None:
+                await interaction.response.send_message("❌ 대상 유저를 서버에서 찾을 수 없습니다.", ephemeral=True)
+                return
+            ok, why = check_moderation_permissions(
+                actor, member, bot_member, action, interaction.guild.owner_id if interaction.guild else None
+            )
+            if not ok:
+                await interaction.response.send_message(f"❌ {why}", ephemeral=True)
+                return
+        else:
+            await interaction.response.send_message(
+                "❌ 이 기록은 되돌리기 지원하지 않습니다. (추방은 재초대 필요)", ephemeral=True
+            )
+            return
         await interaction.response.defer(ephemeral=True)
         try:
             if action == "ban":
                 await interaction.guild.unban(discord.Object(id=target_id), reason=_clean_reason(reason))
-            elif action == "timeout":
-                member = interaction.guild.get_member(target_id) or await interaction.guild.fetch_member(target_id)
+            elif action in ("timeout", "removetimeout"):
+                assert member is not None
                 await member.timeout(None, reason=_clean_reason(reason))
-            elif action == "removetimeout":
-                member = interaction.guild.get_member(target_id) or await interaction.guild.fetch_member(target_id)
-                await member.timeout(None, reason=_clean_reason(reason))
-            else:
-                await interaction.followup.send("❌ 이 기록은 되돌리기 지원하지 않습니다. (추방은 재초대 필요)", ephemeral=True)
-                return
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             await interaction.followup.send("❌ 되돌리기 실패: 대상이 없거나 권한이 부족합니다.", ephemeral=True)
             return
@@ -360,7 +403,9 @@ class Moderation(commands.Cog):
         if not getattr(interaction.user.guild_permissions, "moderate_members", False):
             await interaction.response.send_message("❌ 모더레이터 권한이 필요합니다.", ephemeral=True)
             return
-        ok = db.resolve_moderation_review(review_id, interaction.user.id, note)
+        ok = db.resolve_moderation_review(
+            review_id, interaction.user.id, note, guild_id=interaction.guild.id
+        )
         if not ok:
             await interaction.response.send_message("❌ 검토 항목을 찾을 수 없거나 이미 처리되었습니다.", ephemeral=True)
             return
@@ -380,7 +425,9 @@ class Moderation(commands.Cog):
             await interaction.response.send_message("❌ 대기 중인 검토 항목을 찾을 수 없습니다.", ephemeral=True)
             return
         action_id = await self._audit(interaction, "warn", row["user_id"], f"review:#{review_id}", note, status="warning")
-        db.resolve_moderation_review(review_id, interaction.user.id, f"warn 기록 #{action_id}")
+        db.resolve_moderation_review(
+            review_id, interaction.user.id, f"warn 기록 #{action_id}", guild_id=interaction.guild.id
+        )
         await interaction.response.send_message(
             f"⚠️ 검토 `#{review_id}`를 경고 `#{action_id}`로 전환하고 닫았습니다.", ephemeral=True
         )

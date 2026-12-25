@@ -139,6 +139,17 @@ class AuditUIAndCommandTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(updated["repeat_seconds"], 86400)
                     self.assertGreater(updated["fire_at"], time.time())
 
+                    # repeat를 생략하면 기존 반복 주기가 유지되어야 한다.
+                    await Alarms.alarm_update.callback(alarm_cog, ix, alarm_id=alarm_id, minutes=120)
+                    updated = database.get_alarm(alarm_id, 5)
+                    self.assertEqual(updated["note"], "라면 물 다시 끓이기")
+                    self.assertEqual(updated["repeat_seconds"], 86400)
+
+                    # 명시적으로 none을 주면 반복을 끈다.
+                    await Alarms.alarm_update.callback(alarm_cog, ix, alarm_id=alarm_id, repeat="none")
+                    updated = database.get_alarm(alarm_id, 5)
+                    self.assertEqual(updated["repeat_seconds"], 0)
+
                     ac_alarms = await alarm_cog.alarm_cancel_autocomplete(ix, "라면")
                     self.assertEqual(len(ac_alarms), 1)
                     alarm_id = ac_alarms[0].value
