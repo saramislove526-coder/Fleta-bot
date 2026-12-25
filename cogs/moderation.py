@@ -310,19 +310,30 @@ class Moderation(commands.Cog):
     @app_commands.guild_only()
     async def undo(self, interaction: discord.Interaction, action_id: int, reason: str):
         actor = interaction.user
-        if not hasattr(actor, "guild_permissions") or not actor.guild_permissions.ban_members:
-            await interaction.response.send_message("❌ 서버 밴 관리 권한이 필요합니다.", ephemeral=True)
-            return
-        bot_member = await self._bot_member(interaction)
-        if bot_member is None:
-            await interaction.response.send_message("❌ 봇의 서버 멤버 정보를 확인할 수 없습니다.", ephemeral=True)
-            return
         row = db.get_moderation_action(action_id)
         if not row or row["guild_id"] != interaction.guild.id:
             await interaction.response.send_message("❌ 해당 기록을 찾을 수 없습니다.", ephemeral=True)
             return
         action = row["action"]
         target_id = row["user_id"]
+        if action == "ban":
+            required_permission = "ban_members"
+            permission_label = "밴 관리"
+        elif action in ("timeout", "removetimeout"):
+            required_permission = "moderate_members"
+            permission_label = "타임아웃 해제"
+        else:
+            await interaction.response.send_message(
+                "❌ 이 기록은 되돌리기 지원하지 않습니다. (추방은 재초대 필요)", ephemeral=True
+            )
+            return
+        if not hasattr(actor, "guild_permissions") or not getattr(actor.guild_permissions, required_permission, False):
+            await interaction.response.send_message(f"❌ 서버 {permission_label} 권한이 필요합니다.", ephemeral=True)
+            return
+        bot_member = await self._bot_member(interaction)
+        if bot_member is None:
+            await interaction.response.send_message("❌ 봇의 서버 멤버 정보를 확인할 수 없습니다.", ephemeral=True)
+            return
         member = None
         if action == "ban":
             if not bot_member.guild_permissions.ban_members:

@@ -27,7 +27,9 @@ log = logging.getLogger(__name__)
 def _is_operator(interaction: discord.Interaction) -> bool:
     if not SETTINGS.enabled:
         return False
-    if DISCORD_GUILD_ID and interaction.guild is not None and interaction.guild.id != DISCORD_GUILD_ID:
+    if interaction.guild is None:
+        return False
+    if DISCORD_GUILD_ID and interaction.guild.id != DISCORD_GUILD_ID:
         return False
     if SETTINGS.operator_role_id:
         roles = {getattr(r, "id", None) for r in getattr(interaction.user, "roles", [])}

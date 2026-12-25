@@ -10,7 +10,7 @@
 | `/mod ban` | `ban_members` | 동일 | 확인 후 실행 |
 | `/mod unban` | `ban_members` | 대상 멤버 아님 | 확인 없음(복구 작업) |
 | `/mod removetimeout` | `moderate_members` | 동일 | 확인 없음(복구 작업) |
-| `/mod undo` | `ban_members` | 기록의 대상/행동 | 확인 없음(복구 작업) |
+| `/mod undo` | `ban_members`(밴) 또는 `moderate_members`(타임아웃 해제) | 기록의 대상/행동 | 확인 없음(복구 작업) |
 | `/mod audit` | `administrator` | - | 조회 |
 | `/mod reviews`, `/mod resolve`, `/mod warn_review` | `moderate_members` | - | 검토/경고 기록 |
 

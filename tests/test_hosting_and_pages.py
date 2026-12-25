@@ -1,7 +1,9 @@
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from cogs import hosting as hosting_cog
 from services import hosting, web_search
 
 
@@ -19,6 +21,12 @@ def _settings(**overrides):
     )
     base.update(overrides)
     return hosting.HostingSettings(**base)
+
+
+def test_is_operator_rejects_dm_without_guild_permissions(monkeypatch):
+    monkeypatch.setattr(hosting_cog, "SETTINGS", _settings(enabled=True, operator_role_id=None))
+    interaction = SimpleNamespace(user=SimpleNamespace(guild_permissions=None), guild=None)
+    assert hosting_cog._is_operator(interaction) is False
 
 
 def test_validate_start_enforces_allowlist_and_resource_caps():
