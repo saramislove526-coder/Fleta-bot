@@ -216,6 +216,8 @@ class Events(commands.Cog):
         is_reply = False
         if message.guild is not None and not (is_mentioned or triggered):
             is_reply = await self._is_reply_to_bot(message)
+            if message.author.id in self.processing_users:
+                return
 
         # DM은 1:1 대화이므로 항상 응답.
         # 서버에서는 멘션(@플레타), 답장(Reply), 트리거("플레타 ...")일 때만 명확히 응답.
@@ -268,9 +270,13 @@ class Events(commands.Cog):
             prompt = "The user called your name without adding a new topic. Continue the most recent conversation naturally."
         prompt = prompt[:MAX_USER_INPUT_CHARS + 200]
 
-        # 만료된 세션 주기적 정리
+        # 만료된 세션 및 오래된 쿨다운 기록 주기적 정리
+        now = time.monotonic()
         if len(self.active_conversations) > 300:
             self.active_conversations = {k: v for k, v in self.active_conversations.items() if v > now}
+        if len(self.user_cooldowns) > 2000:
+            cutoff = now - 60.0
+            self.user_cooldowns = {uid: ts for uid, ts in self.user_cooldowns.items() if ts > cutoff}
 
         # 자연어 알람 지시 감지 (본 응답 생성과 병렬 실행, 관련 키워드가 있을 때만)
         intent_coro = None

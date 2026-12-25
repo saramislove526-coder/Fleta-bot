@@ -1,6 +1,7 @@
 import re
 import os
 import logging
+from urllib.parse import urlparse
 
 import discord
 from discord import app_commands
@@ -14,6 +15,14 @@ from utils.embeds import affection_bar
 from utils.helpers import check_character_safety, sanitize_character_field
 
 log = logging.getLogger(__name__)
+
+
+def _is_valid_http_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except (ValueError, TypeError):
+        return False
 
 
 class PublicCharacterSelectView(discord.ui.View):
@@ -98,7 +107,7 @@ class Character(commands.Cog):
             description=character['description'] or '소개 없음',
             color=discord.Color.green(),
         )
-        if character['avatar']:
+        if character['avatar'] and _is_valid_http_url(character['avatar']):
             embed.set_thumbnail(url=character['avatar'])
         embed.add_field(name='성격', value=character['personality'] or '없음', inline=True)
         embed.add_field(name='말투', value=character['speech'] or '없음', inline=True)
@@ -201,6 +210,12 @@ class Character(commands.Cog):
         speech = sanitize_character_field(speech)
         world = sanitize_character_field(world)
         avatar_url = avatar.strip()
+        if avatar_url and not _is_valid_http_url(avatar_url):
+            await interaction.response.send_message(
+                "아바타 URL은 `http://` 또는 `https://`로 시작하는 올바른 이미지 주소여야 합니다.",
+                ephemeral=True,
+            )
+            return
 
         character_id = db.create_character(
             interaction.user.id,
@@ -219,7 +234,8 @@ class Character(commands.Cog):
             description=f"**소개**: {description[:300] or '소개 없음'}\n**성격**: {personality[:200] or '미설정'}",
             color=discord.Color.green()
         )
-        embed.set_thumbnail(url=avatar_url)
+        if avatar_url:
+            embed.set_thumbnail(url=avatar_url)
         embed.set_footer(text="`/character select` 명령어로 이 캐릭터를 선택하면 바로 대화할 수 있습니다.")
         await interaction.response.send_message(embed=embed)
 
@@ -296,7 +312,7 @@ class Character(commands.Cog):
             return
         value = AffectionService.get(interaction.user.id, character["id"])
         embed = discord.Embed(title="🧠 현재 선택된 캐릭터", color=discord.Color.blurple())
-        if character['avatar']:
+        if character['avatar'] and _is_valid_http_url(character['avatar']):
             embed.set_thumbnail(url=character['avatar'])
         embed.add_field(name="이름", value=character['name'], inline=False)
         embed.add_field(name="소개", value=character['description'] or '소개 없음', inline=False)

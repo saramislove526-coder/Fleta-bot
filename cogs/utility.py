@@ -1,6 +1,9 @@
 """유틸리티 명령어 모음: 채널 요약, 투표, 정보 조회, 번역, 수학 등"""
+import ast
 import asyncio
 import logging
+import math
+import operator
 import random
 import re
 from datetime import datetime, timezone, timedelta
@@ -13,6 +16,87 @@ from services.ai_service import _request_generation
 from utils.helpers import sanitize_mentions
 
 log = logging.getLogger(__name__)
+
+
+_SAFE_MATH_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_SAFE_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_SAFE_MATH_NAMES = {
+    "pi": math.pi,
+    "e": math.e,
+}
+_SAFE_MATH_FUNCS = {
+    "sqrt": math.sqrt,
+    "abs": abs,
+    "round": round,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "log": math.log,
+    "log10": math.log10,
+    "log2": math.log2,
+    "pow": pow,
+    "floor": math.floor,
+    "ceil": math.ceil,
+    "min": min,
+    "max": max,
+}
+
+
+def safe_eval_math(expression: str) -> int | float:
+    """Safely evaluate basic math expressions using AST without eval()."""
+    expr = (expression or "").strip()
+    if not expr or len(expr) > 200:
+        raise ValueError("Expression empty or too long")
+    node = ast.parse(expr, mode="eval")
+
+    def _eval(n: ast.AST, depth: int = 0) -> int | float:
+        if depth > 25:
+            raise ValueError("Expression too complex")
+        if isinstance(n, ast.Expression):
+            return _eval(n.body, depth + 1)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            return n.value
+        if isinstance(n, ast.Name):
+            if n.id in _SAFE_MATH_NAMES:
+                return _SAFE_MATH_NAMES[n.id]
+            raise ValueError(f"Unknown name: {n.id}")
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _SAFE_UNARY_OPS:
+            return _SAFE_UNARY_OPS[type(n.op)](_eval(n.operand, depth + 1))
+        if isinstance(n, ast.BinOp) and type(n.op) in _SAFE_MATH_OPS:
+            left = _eval(n.left, depth + 1)
+            right = _eval(n.right, depth + 1)
+            if isinstance(n.op, ast.Pow):
+                if abs(right) > 1000 or (abs(left) > 10000 and abs(right) > 20):
+                    raise ValueError("Exponent too large")
+            return _SAFE_MATH_OPS[type(n.op)](left, right)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and not n.keywords:
+            func = _SAFE_MATH_FUNCS.get(n.func.id)
+            if func is None:
+                raise ValueError(f"Unknown function: {n.func.id}")
+            args = [_eval(arg, depth + 1) for arg in n.args]
+            if not args or len(args) > 10:
+                raise ValueError("Invalid argument count")
+            if n.func.id == "pow" and len(args) == 2:
+                if abs(args[1]) > 1000 or (abs(args[0]) > 10000 and abs(args[1]) > 20):
+                    raise ValueError("Exponent too large")
+            return func(*args)
+        raise ValueError("Unsupported expression")
+
+    result = _eval(node)
+    if not isinstance(result, (int, float)) or math.isnan(result) or math.isinf(result):
+        raise ValueError("Invalid numeric result")
+    return result
 
 
 class Utility(commands.Cog):
@@ -29,7 +113,7 @@ class Utility(commands.Cog):
         try:
             messages_list = []
             async for msg in interaction.channel.history(limit=count):
-                if msg.author.bot and msg.author.id == self.bot.user.id:
+                if self.bot.user and msg.author.bot and msg.author.id == self.bot.user.id:
                     continue
                 content = msg.content.strip()
                 if not content:
@@ -115,7 +199,8 @@ class Utility(commands.Cog):
     @app_commands.describe(user="정보를 볼 유저 (비워두면 본인)")
     async def userinfo(self, interaction: discord.Interaction, user: discord.Member = None):
         target = user or interaction.user
-        embed = discord.Embed(title=f"👤 {target.display_name}", color=target.color or discord.Color.blurple())
+        target_color = getattr(target, "color", None) or discord.Color.blurple()
+        embed = discord.Embed(title=f"👤 {target.display_name}", color=target_color)
         if target.avatar:
             embed.set_thumbnail(url=target.avatar.url)
         embed.add_field(name="🏷️ 사용자명", value=str(target), inline=True)
@@ -123,9 +208,10 @@ class Utility(commands.Cog):
         embed.add_field(name="📅 계정 생성", value=target.created_at.strftime("%Y-%m-%d"), inline=True)
         if hasattr(target, "joined_at") and target.joined_at:
             embed.add_field(name="📥 서버 참가", value=target.joined_at.strftime("%Y-%m-%d"), inline=True)
-        roles = [r.mention for r in target.roles[1:]][:10]
+        raw_roles = getattr(target, "roles", None) or []
+        roles = [r.mention for r in raw_roles[1:]][:10]
         if roles:
-            embed.add_field(name=f"🎭 역할 ({len(target.roles) - 1}개)", value=" ".join(roles), inline=False)
+            embed.add_field(name=f"🎭 역할 ({len(raw_roles) - 1}개)", value=" ".join(roles), inline=False)
         await interaction.response.send_message(embed=embed)
 
     # ── 아바타 ──
@@ -192,28 +278,9 @@ class Utility(commands.Cog):
     @app_commands.command(name="calc", description="수학 계산을 해줍니다.")
     @app_commands.describe(expression="계산할 수식 (예: 2+3*4, sqrt(16), 15%4)")
     async def calc(self, interaction: discord.Interaction, expression: str):
-        # 안전한 수학 계산만 허용 (eval 대신 제한된 파서 사용)
-        import math
         safe_expr = expression.strip()
-        # 허용 문자: 숫자, 연산자, 괄호, 공백, 소수점, 수학 함수명
-        if not re.match(r'^[\d\s+\-*/().%,a-zA-Z_]+$', safe_expr):
-            await interaction.response.send_message("❌ 유효하지 않은 수식이에요!", ephemeral=True)
-            return
-        # 금지 키워드 (코드 실행 방지)
-        forbidden = ['import', 'exec', 'eval', 'open', 'os', 'sys', '__', 'lambda', 'class', 'def', 'print', 'input', 'file', 'globals', 'locals', 'compile', 'getattr', 'setattr', 'delattr']
-        if any(kw in safe_expr.lower() for kw in forbidden):
-            await interaction.response.send_message("❌ 허용되지 않는 표현이에요!", ephemeral=True)
-            return
         try:
-            allowed_names = {
-                "sqrt": math.sqrt, "abs": abs, "round": round,
-                "sin": math.sin, "cos": math.cos, "tan": math.tan,
-                "log": math.log, "log10": math.log10, "log2": math.log2,
-                "pi": math.pi, "e": math.e, "pow": pow,
-                "floor": math.floor, "ceil": math.ceil,
-                "min": min, "max": max,
-            }
-            result = eval(safe_expr, {"__builtins__": {}}, allowed_names)
+            result = safe_eval_math(safe_expr)
             if isinstance(result, float):
                 if result == int(result) and abs(result) < 1e15:
                     result = int(result)

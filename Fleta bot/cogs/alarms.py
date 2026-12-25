@@ -69,6 +69,11 @@ class Alarms(commands.Cog):
     async def _fire_due_alarms(self):
         for alarm in db.get_due_alarms(time.time()):
             channel = self.bot.get_channel(alarm["channel_id"])
+            if channel is None:
+                try:
+                    channel = await self.bot.fetch_channel(alarm["channel_id"])
+                except discord.DiscordException:
+                    channel = None
             repeat = alarm["repeat_seconds"] or 0
 
             # 반복 알람은 다음 주기로 재예약, 1회성은 삭제

@@ -598,7 +598,8 @@ async def generate_response(user_id: int, guild_id: int | None, message: str, im
 
     if memory := extract_memory(original_message):
         save_memory(user_id, character["id"], memory)
-    remember_message(user_id, character["id"], original_message)
+    else:
+        remember_message(user_id, character["id"], original_message)
 
     # 장기 대화는 자동 요약하여 컨텍스트 창을 유지 (임계치 미만이면 즉시 반환)
     await asyncio.to_thread(_summarize_conversation, user_id, character["id"])

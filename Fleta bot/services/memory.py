@@ -7,10 +7,16 @@ def get_memories(user_id: int, character_id: int) -> list[str]:
     return [row["memory"] for row in db.get_memories(user_id, character_id, MAX_MEMORY_ITEMS)]
 
 
-def save_memory(user_id: int, character_id, text) -> None:
-    cleaned = " ".join(text.split()).strip()[:500]
-    if cleaned:
-        db.add_memory(user_id, character_id, cleaned)
+def save_memory(user_id: int, character_id: int, text: str) -> bool:
+    cleaned = _cleaned(text)[:500]
+    if not cleaned:
+        return False
+    cleaned_key = _normalized(cleaned)
+    for row in db.get_memories(user_id, character_id, 200):
+        if _normalized(row["memory"]) == cleaned_key:
+            return False
+    db.add_memory(user_id, character_id, cleaned)
+    return True
 
 
 # 기억 규칙: (우선순위, 키워드 목록)
@@ -22,7 +28,7 @@ MEMORY_RULES = (
         "내 취미", "제 취미", "내 성격", "내 꿈", "내 목표", "내 학교", "내 전공", "내 학과",
         "내가 사는", "내가 다니는", "내가 좋아하는", "내가 싫어하는", "내가 자주", "내가 가진",
         "내 친구", "내 가족", "내 동생", "내 형", "내 누나", "내 오빠", "내 남친", "내 여친",
-        "우리 집", "혈액형", "mbti", "MBTI", "나는 ", "저는 ", "난 ", "전 ",
+        "우리 집", "혈액형", "mbti", "MBTI", "나는 ", "저는 ", "난 ",
     )),
     (3, (
         "좋아해", "좋아함", "싫어해", "싫어함", "못 먹어", "안 먹어", "키우고", "키워", "키움",
@@ -31,6 +37,9 @@ MEMORY_RULES = (
     )),
 )
 
+# 문장/절 시작 위치의 1인칭 주어 '전 ' ("10분 전 ", "그 전 " 오탐 방지)
+_FIRST_PERSON_JEON = re.compile(r"(?:^|[,.!?]\s*)전\s+(?!(?:에|에는|부터|까지)\b)")
+
 # 순수 부정/반박 (사실 저장이 아닌 반박 대화)
 DENIAL_PATTERNS = (
     "아니야", "아니거든", "아닌데", "아닙니다", "거짓말이야", "그런 적 없어", "착각이야", "틀렸어",
@@ -38,7 +47,7 @@ DENIAL_PATTERNS = (
 
 
 def _cleaned(text: str) -> str:
-    return " ".join(text.split()).strip()
+    return " ".join((text or "").split()).strip()
 
 
 def _normalized(text: str) -> str:
@@ -73,6 +82,9 @@ def remember_message(user_id: int, character_id: int, text: str) -> None:
                 break
         if matched_priority >= 1:
             break
+
+    if matched_priority == 0 and _FIRST_PERSON_JEON.search(cleaned):
+        matched_priority = 2
 
     if matched_priority == 0:
         return

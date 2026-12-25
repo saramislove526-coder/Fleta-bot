@@ -65,6 +65,9 @@ class Database:
             note TEXT DEFAULT '', repeat_seconds INTEGER DEFAULT 0,
             created_at TEXT DEFAULT (datetime('now', 'localtime'))
         );
+        CREATE INDEX IF NOT EXISTS idx_conversations_user_char ON conversations(user_id, character_id, id);
+        CREATE INDEX IF NOT EXISTS idx_memories_user_char ON memories(user_id, character_id, id);
+        CREATE INDEX IF NOT EXISTS idx_alarms_fire_at ON alarms(fire_at);
         """)
         self.conn.commit()
 
@@ -165,12 +168,13 @@ class Database:
         character = self.get_character_by_name(owner_id, name)
         if not character:
             return False
-        self.cursor.execute("DELETE FROM characters WHERE id = ?", (character["id"],))
-        self.cursor.execute("DELETE FROM memories WHERE character_id = ?", (character["id"],))
-        self.cursor.execute("DELETE FROM conversations WHERE character_id = ?", (character["id"],))
-        self.cursor.execute("DELETE FROM affection WHERE character_id = ?", (character["id"],))
-        self.cursor.execute("UPDATE users SET selected_character = NULL WHERE selected_character = ?", (character["id"],))
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute("DELETE FROM characters WHERE id = ?", (character["id"],))
+            self.conn.execute("DELETE FROM memories WHERE character_id = ?", (character["id"],))
+            self.conn.execute("DELETE FROM conversations WHERE character_id = ?", (character["id"],))
+            self.conn.execute("DELETE FROM summaries WHERE character_id = ?", (character["id"],))
+            self.conn.execute("DELETE FROM affection WHERE character_id = ?", (character["id"],))
+            self.conn.execute("UPDATE users SET selected_character = NULL WHERE selected_character = ?", (character["id"],))
         return True
 
     def set_character_thread(self, character_id, thread_id):
