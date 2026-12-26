@@ -236,6 +236,7 @@ class Events(commands.Cog):
                 response_text=meta.get("response_text", ""),
                 grounded=bool(meta.get("grounded")),
                 raw_user_message=meta.get("raw_user_message", ""),
+                fact_saved=bool(meta.get("fact_saved")),
             )
         )
 

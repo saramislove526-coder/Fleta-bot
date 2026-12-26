@@ -83,9 +83,9 @@ log = logging.getLogger(__name__)
 # 역할별 모델 계층화, 무료 우선 폴백, Dual-Path(Fast vs ReAct Agent), 사후 백그라운드 학습을 조율합니다.
 # ──────────────────────────────────────────────
 
-_PROVIDER_POOL = ["upstage", "groq", "nvidia", "gemini", "openrouter", "huggingface", "ollama", "openai"]
-_TOOL_PREFERRED_POOL = ["groq", "gemini", "upstage", "openrouter", "nvidia", "huggingface", "ollama", "openai"]
-_BACKGROUND_PREFERRED_POOL = ["groq", "gemini", "upstage", "openrouter", "nvidia", "huggingface", "ollama", "openai"]
+_PROVIDER_POOL = ["gemini", "groq", "upstage", "nvidia", "openrouter", "huggingface", "ollama", "openai"]
+_TOOL_PREFERRED_POOL = ["gemini", "groq", "upstage", "openrouter", "nvidia", "huggingface", "ollama", "openai"]
+_BACKGROUND_PREFERRED_POOL = ["gemini", "openrouter", "nvidia", "upstage", "groq", "huggingface", "ollama", "openai"]
 
 _PROVIDER_ENV = {
     "gemini": "GEMINI_API_KEY",
@@ -115,6 +115,8 @@ _SUMMARIZING_PAIRS: set[tuple[int, int]] = set()
 _provider_rr_index = 0
 _provider_cooldowns: dict[str, float] = {}
 _model_cooldowns: dict[str, float] = {}
+_rate_cooldowns: dict[str, float] = {}
+_FACT_EXTRACT_COOLDOWNS: dict[int, float] = {}
 _ORIGINAL_HTTPX_POST = httpx.post
 _ORIGINAL_SEARCH_WEB = search_web
 _ORIGINAL_DEEP_SEARCH = deep_search
@@ -155,7 +157,19 @@ class AIServiceError(RuntimeError):
 
 class AIRateLimitError(AIServiceError):
     """토큰 및 요청 한도 초과 예외"""
-    pass
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        payload_too_large: bool = False,
+        quota_exhausted: bool = False,
+    ):
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.payload_too_large = payload_too_large
+        self.quota_exhausted = quota_exhausted
 
 
 class AIConfigError(AIServiceError):
@@ -194,6 +208,21 @@ def _key_count(provider: str) -> int:
 
 def _key_id(provider: str, key_index: int) -> str:
     return f"{provider}#{key_index}"
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        secs = float(str(raw).strip())
+        if secs > 0:
+            return max(5.0, min(90.0, secs))
+    except (TypeError, ValueError):
+        return None
+    return None
 
 
 def _is_rate_limit_error(status_code: int, response_text: str) -> bool:
@@ -339,7 +368,23 @@ def _single_api_call_raw(
 
     if not response.is_success:
         if _is_rate_limit_error(response.status_code, response.text):
-            raise AIRateLimitError(f"{provider} 한도/토큰 초과 ({response.status_code}): {response.text[:100]}")
+            lower_txt = response.text.lower()
+            retry_after = _parse_retry_after(getattr(response, "headers", None))
+            payload_too_large = (
+                response.status_code == 413
+                or "request too large" in lower_txt
+                or ("too large" in lower_txt and "token" in lower_txt)
+            )
+            quota_exhausted = any(
+                kw in lower_txt
+                for kw in ("exceeded your current quota", "insufficient_quota", "billing", "credit balance")
+            )
+            raise AIRateLimitError(
+                f"{provider} 한도/토큰 초과 ({response.status_code}): {response.text[:100]}",
+                retry_after=retry_after,
+                payload_too_large=payload_too_large,
+                quota_exhausted=quota_exhausted,
+            )
         if response.status_code in (401, 402, 403):
             raise AIConfigError(
                 f"{provider} 인증/크레딧 오류 ({response.status_code}): {response.text[:160]}",
@@ -397,20 +442,26 @@ def _single_api_call(
 
 def _order_providers_for_task(available: list[str], task_type: str, rr_idx: int) -> list[str]:
     if task_type == "chat":
-        # 페르소나 문체 일관성: 1순위 AI_PROVIDER가 가용하면 고정 우선 사용
+        # 페르소나 문체 일관성: 1순위 AI_PROVIDER가 가용하면 우선 사용하되 유료 openai는 항상 맨 뒤 배치
         if AI_PROVIDER in available:
             others = [p for p in available if p != AI_PROVIDER]
-            start_idx = rr_idx % len(others) if others else 0
-            return [AI_PROVIDER] + others[start_idx:] + others[:start_idx]
-        start_idx = rr_idx % len(available)
-        return available[start_idx:] + available[:start_idx]
+            free_others = [p for p in others if p != "openai"]
+            paid_others = [p for p in others if p == "openai"]
+            start_idx = rr_idx % len(free_others) if free_others else 0
+            rotated_free = free_others[start_idx:] + free_others[:start_idx]
+            return [AI_PROVIDER] + rotated_free + paid_others
+        free_avail = [p for p in available if p != "openai"]
+        paid_avail = [p for p in available if p == "openai"]
+        start_idx = rr_idx % len(free_avail) if free_avail else 0
+        rotated_free = free_avail[start_idx:] + free_avail[:start_idx]
+        return rotated_free + paid_avail
 
     pool = _TOOL_PREFERRED_POOL if task_type in ("tool", "reasoning") else _BACKGROUND_PREFERRED_POOL
     ordered = [p for p in pool if p in available]
     for p in available:
         if p not in ordered:
             ordered.append(p)
-    if AI_PROVIDER in ordered and task_type == "tool" and AI_PROVIDER in ("groq", "gemini", "openai", "upstage"):
+    if AI_PROVIDER in ordered and task_type == "tool" and AI_PROVIDER in ("gemini", "groq", "openai", "upstage"):
         ordered.remove(AI_PROVIDER)
         ordered.insert(0, AI_PROVIDER)
     return ordered
@@ -422,6 +473,57 @@ def _models_for_task(provider: str, task_type: str) -> list[str]:
         # 백그라운드 작업(요약/사실 추출)은 경량·고속 모델(예: solar-mini, gpt-oss-20b)을 우선 사용
         return list(reversed(models))
     return models
+
+
+def _message_text_len(msg: dict[str, Any]) -> int:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        return sum(len(str(item.get("text") or "")) for item in content if isinstance(item, dict))
+    return 0
+
+
+def _shrink_messages_for_token_limit(messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """토큰 한도(413/TPM) 초과 시 핵심 규칙과 최근 대화만 남겨 경량 재시도용 메시지를 만든다."""
+    if len(messages) < 2:
+        return None
+    orig_chars = sum(_message_text_len(m) for m in messages)
+    if orig_chars <= 2400:
+        return None
+
+    shrunk: list[dict[str, Any]] = []
+    first = copy.deepcopy(messages[0])
+    if first.get("role") == "system" and isinstance(first.get("content"), str) and len(first["content"]) > 1400:
+        sys_txt = first["content"]
+        first["content"] = sys_txt[:850] + "\n...\n" + sys_txt[-500:]
+    shrunk.append(first)
+
+    middle = messages[1:-1] if len(messages) > 2 else []
+    for item in middle[-2:]:
+        m = copy.deepcopy(item)
+        if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 600:
+            m["content"] = m["content"][:600] + "..."
+        elif isinstance(m.get("content"), str) and len(m["content"]) > 300:
+            m["content"] = m["content"][:300] + "..."
+        shrunk.append(m)
+
+    last = copy.deepcopy(messages[-1])
+    last_content = last.get("content")
+    if isinstance(last_content, str) and len(last_content) > 1800:
+        last["content"] = last_content[:700] + "\n...\n" + last_content[-1050:]
+    elif isinstance(last_content, list):
+        for part in last_content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                txt = str(part.get("text") or "")
+                if len(txt) > 1400:
+                    part["text"] = txt[:1400] + "..."
+    shrunk.append(last)
+
+    shrunk_chars = sum(_message_text_len(m) for m in shrunk)
+    if shrunk_chars >= orig_chars - 300:
+        return None
+    return shrunk
 
 
 def _request_chat_completion(
@@ -441,15 +543,32 @@ def _request_chat_completion(
     configured = [p for p in _PROVIDER_POOL if _is_provider_configured(p)]
     if not configured:
         raise AIServiceError(
-            "사용 가능한 AI 프로바이더가 없습니다. .env에 UPSTAGE_API_KEY/OPENAI_API_KEY/NVIDIA_API_KEY/GROQ_API_KEY/HF_TOKEN/OPENROUTER_API_KEY 중 하나 또는 OLLAMA_HOST(원격 Ollama 서버)를 설정해 주세요."
+            "사용 가능한 AI 프로바이더가 없습니다. .env에 GEMINI_API_KEY/GROQ_API_KEY/UPSTAGE_API_KEY/NVIDIA_API_KEY/OPENROUTER_API_KEY/HF_TOKEN/OPENAI_API_KEY 중 하나 또는 OLLAMA_HOST(원격 Ollama 서버)를 설정해 주세요."
         )
 
     def _model_key(p: str, m: str) -> str:
         return f"{p}|{m}"
 
+    def _rate_key(p: str, m: str, k: int) -> str:
+        return f"{p}|{m}#{k}"
+
+    def _target_ready_at(p: str, m: str, k: int) -> float:
+        return max(
+            _provider_cooldowns.get(_key_id(p, k), 0),
+            _model_cooldowns.get(_model_key(p, m), 0),
+            _rate_cooldowns.get(_rate_key(p, m, k), 0),
+        )
+
     with _STATE_LOCK:
         def _cooldown_of(p: str) -> float:
-            return min(_provider_cooldowns.get(_key_id(p, i), 0) for i in range(_key_count(p)))
+            p_models = _models_for_task(p, task_type)
+            if not p_models:
+                return min(_provider_cooldowns.get(_key_id(p, i), 0) for i in range(_key_count(p)))
+            return min(
+                _target_ready_at(p, m, k)
+                for k in range(_key_count(p))
+                for m in p_models
+            )
 
         available = [p for p in configured if _cooldown_of(p) <= now]
         if not available:
@@ -466,6 +585,7 @@ def _request_chat_completion(
             if _provider_cooldowns.get(_key_id(p, k), 0) <= now
             for m in _models_for_task(p, task_type)
             if _model_cooldowns.get(_model_key(p, m), 0) <= now
+            and _rate_cooldowns.get(_rate_key(p, m, k), 0) <= now
         ]
         if not targets:
             all_targets = [
@@ -478,80 +598,113 @@ def _request_chat_completion(
                 raise AIServiceError("설정된 프로바이더에 사용할 모델이 없습니다. .env의 XXX_MODEL 항목을 확인해 주세요.")
             targets = sorted(
                 all_targets,
-                key=lambda t: max(_provider_cooldowns.get(_key_id(t[0], t[2]), 0), _model_cooldowns.get(_model_key(t[0], t[1]), 0)),
-            )[:1]
+                key=lambda t: _target_ready_at(t[0], t[1], t[2]),
+            )[:2]
 
     log.info("AI 시도 순서 (%s): %s", task_type, [f"{p}:{m}#{k + 1}" for p, m, k in targets])
 
     errors: list[str] = []
     cooled_this_round: set[str] = set()
-    for provider, model, key_index in targets:
-        key_id = _key_id(provider, key_index)
-        if key_id in cooled_this_round:
-            errors.append(f"{provider}:{model} -> 키 쿨다운으로 건너뜀")
-            continue
-        try:
-            if tools is None and reasoning_effort == "none" and _single_api_call is not _ORIGINAL_SINGLE_API_CALL:
-                raw_text = _single_api_call(
-                    provider,
-                    copy.deepcopy(messages),
-                    image_urls,
-                    max_tokens,
-                    temperature,
-                    model=model,
-                    key_index=key_index,
-                )
-                raw_res = {"content": raw_text, "tool_calls": [], "provider": provider, "model": model}
-            else:
-                raw_res = _single_api_call_raw(
-                    provider,
-                    copy.deepcopy(messages),
-                    image_urls=image_urls,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    model=model,
-                    key_index=key_index,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    reasoning_effort=reasoning_effort,
-                )
+    rate_limited_targets: set[tuple[str, str, int]] = set()
+    saw_rate_or_size_limit = False
 
-            raw_text = str(raw_res.get("content") or "")
-            cleaned = re.sub(r"<think>.*?</think>\s*", "", raw_text, flags=re.DOTALL).strip()
-            cleaned = clean_chinese_text(cleaned)
-            cleaned = sanitize_mentions(cleaned)
-            tool_calls = raw_res.get("tool_calls") or []
-            if cleaned or tool_calls:
-                log.info("AI 응답 성공 (프로바이더: %s, 모델: %s)", provider, model)
-                return {
-                    "content": cleaned,
-                    "tool_calls": tool_calls,
-                    "provider": provider,
-                    "model": raw_res.get("model", model),
-                }
-        except AIRateLimitError as rle:
-            log.warning("프로바이더 [%s] %d번째 키 한도 초과! 60초간 쿨다운: %s", provider, key_index + 1, rle)
-            with _STATE_LOCK:
-                _provider_cooldowns[key_id] = time.time() + 60.0
-            cooled_this_round.add(key_id)
-            errors.append(f"{provider}:{model} -> {rle}")
-            continue
-        except AIConfigError as cfg_err:
-            if cfg_err.provider_wide:
-                log.warning("프로바이더 [%s] 인증/설정 오류! %.0f분 쿨다운: %s", provider, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err)
-                with _STATE_LOCK:
-                    _provider_cooldowns[key_id] = time.time() + _CONFIG_COOLDOWN_SECONDS
-                cooled_this_round.add(key_id)
-            else:
-                log.warning("프로바이더 [%s] 모델 [%s] 오류! %.0f분 모델 쿨다운: %s", provider, model, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err)
-                with _STATE_LOCK:
-                    _model_cooldowns[_model_key(provider, model)] = time.time() + _CONFIG_COOLDOWN_SECONDS
-            errors.append(f"{provider}:{model} -> {cfg_err}")
-            continue
-        except Exception as err:
-            log.warning("프로바이더 [%s] 모델 [%s] 오류, 다음 타깃으로 이동: %s", provider, model, err)
-            errors.append(f"{provider}:{model} -> {err}")
-            continue
+    def _run_targets(call_messages: list[dict], candidate_targets: list[tuple[str, str, int]], req_max_tokens: int) -> dict[str, Any] | None:
+        nonlocal saw_rate_or_size_limit
+        for provider, model, key_index in candidate_targets:
+            key_id = _key_id(provider, key_index)
+            if key_id in cooled_this_round:
+                errors.append(f"{provider}:{model} -> 키 쿨다운으로 건너뜀")
+                continue
+            try:
+                if tools is None and reasoning_effort == "none" and _single_api_call is not _ORIGINAL_SINGLE_API_CALL:
+                    raw_text = _single_api_call(
+                        provider,
+                        copy.deepcopy(call_messages),
+                        image_urls,
+                        req_max_tokens,
+                        temperature,
+                        model=model,
+                        key_index=key_index,
+                    )
+                    raw_res = {"content": raw_text, "tool_calls": [], "provider": provider, "model": model}
+                else:
+                    raw_res = _single_api_call_raw(
+                        provider,
+                        copy.deepcopy(call_messages),
+                        image_urls=image_urls,
+                        max_tokens=req_max_tokens,
+                        temperature=temperature,
+                        model=model,
+                        key_index=key_index,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        reasoning_effort=reasoning_effort,
+                    )
+
+                raw_text = str(raw_res.get("content") or "")
+                cleaned = re.sub(r"<think>.*?</think>\s*", "", raw_text, flags=re.DOTALL).strip()
+                cleaned = clean_chinese_text(cleaned)
+                cleaned = sanitize_mentions(cleaned)
+                tool_calls = raw_res.get("tool_calls") or []
+                if cleaned or tool_calls:
+                    log.info("AI 응답 성공 (프로바이더: %s, 모델: %s)", provider, model)
+                    return {
+                        "content": cleaned,
+                        "tool_calls": tool_calls,
+                        "provider": provider,
+                        "model": raw_res.get("model", model),
+                    }
+            except AIRateLimitError as rle:
+                saw_rate_or_size_limit = True
+                if getattr(rle, "quota_exhausted", False):
+                    log.warning("프로바이더 [%s] %d번째 키 할당량 소진! 5분간 쿨다운: %s", provider, key_index + 1, rle)
+                    with _STATE_LOCK:
+                        _provider_cooldowns[key_id] = time.time() + 300.0
+                    cooled_this_round.add(key_id)
+                else:
+                    is_large = bool(getattr(rle, "payload_too_large", False))
+                    cd_secs = getattr(rle, "retry_after", None) or (20.0 if is_large else 35.0)
+                    log.warning(
+                        "모델 [%s:%s] #%d 토큰/속도 한도 초과 (%.0fs 쿨다운, 다른 모델/프로바이더로 전환): %s",
+                        provider, model, key_index + 1, cd_secs, rle,
+                    )
+                    with _STATE_LOCK:
+                        _rate_cooldowns[_rate_key(provider, model, key_index)] = time.time() + cd_secs
+                    rate_limited_targets.add((provider, model, key_index))
+                errors.append(f"{provider}:{model} -> {rle}")
+                continue
+            except AIConfigError as cfg_err:
+                if cfg_err.provider_wide:
+                    log.warning("프로바이더 [%s] 인증/설정 오류! %.0f분 쿨다운: %s", provider, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err)
+                    with _STATE_LOCK:
+                        _provider_cooldowns[key_id] = time.time() + _CONFIG_COOLDOWN_SECONDS
+                    cooled_this_round.add(key_id)
+                else:
+                    log.warning("프로바이더 [%s] 모델 [%s] 오류! %.0f분 모델 쿨다운: %s", provider, model, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err)
+                    with _STATE_LOCK:
+                        _model_cooldowns[_model_key(provider, model)] = time.time() + _CONFIG_COOLDOWN_SECONDS
+                errors.append(f"{provider}:{model} -> {cfg_err}")
+                continue
+            except Exception as err:
+                log.warning("프로바이더 [%s] 모델 [%s] 오류, 다음 타깃으로 이동: %s", provider, model, err)
+                errors.append(f"{provider}:{model} -> {err}")
+                continue
+        return None
+
+    res = _run_targets(messages, targets, max_tokens)
+    if res is not None:
+        return res
+
+    if saw_rate_or_size_limit and tools is None:
+        shrunk = _shrink_messages_for_token_limit(messages)
+        retry_targets = [t for t in targets if _key_id(t[0], t[2]) not in cooled_this_round]
+        if shrunk is not None and retry_targets:
+            orig_chars = sum(_message_text_len(m) for m in messages)
+            shrunk_chars = sum(_message_text_len(m) for m in shrunk)
+            log.info("토큰 한도 회피를 위해 프롬프트 경량화 후 재시도 (%d -> %d chars)", orig_chars, shrunk_chars)
+            res = _run_targets(shrunk, retry_targets, min(max_tokens, 450))
+            if res is not None:
+                return res
 
     raise AIServiceError("모든 AI 프로바이더 접속에 실패했습니다: " + " | ".join(errors))
 
@@ -760,6 +913,37 @@ def _format_response_with_sources(response: str, sources: list[tuple[str, str]],
     return sanitize_mentions(body + suffix)
 
 
+_FACT_SIGNAL_RE = re.compile(
+    r"(?:나는|저는|난|전\s|내가|제가|내\s|제\s|우리|살아|살고|다니|좋아|싫어|취미|직업|이름|생일|목표|계획|키우|못\s*먹|안\s*먹|알레르기|전공|이사|결혼|졸업|입사)"
+)
+
+
+def _should_extract_facts_llm(user_id: int, user_utterance: str, fact_saved: bool) -> bool:
+    """불필요한 백그라운드 토큰 소모를 막기 위해 규칙 미저장+자기소개 단서+45초 쿨다운일 때만 LLM 추출 허용."""
+    if fact_saved:
+        return False
+    text = (user_utterance or "").strip()
+    if len(text) < 22:
+        return False
+    if re.search(r"[?？]\s*$", text) and not re.search(r"(?:나는|저는|내\s|제\s|내가)", text):
+        return False
+    if not _FACT_SIGNAL_RE.search(text):
+        return False
+
+    now = time.monotonic()
+    with _STATE_LOCK:
+        last_ts = _FACT_EXTRACT_COOLDOWNS.get(user_id, 0.0)
+        if now - last_ts < 45.0:
+            return False
+        if len(_FACT_EXTRACT_COOLDOWNS) > 500:
+            cutoff = now - 300.0
+            stale = [uid for uid, ts in _FACT_EXTRACT_COOLDOWNS.items() if ts < cutoff]
+            for uid in stale:
+                del _FACT_EXTRACT_COOLDOWNS[uid]
+        _FACT_EXTRACT_COOLDOWNS[user_id] = now
+    return True
+
+
 def run_post_turn_maintenance(
     user_id: int,
     character_id: int,
@@ -777,11 +961,12 @@ def run_post_turn_maintenance(
     response_text: str = "",
     grounded: bool = False,
     raw_user_message: str = "",
+    fact_saved: bool = False,
 ) -> int | None:
     """응답 전송 이후 백그라운드에서 요약, 사실 추출, 선호 학습, 트레이싱을 수행한다."""
     _summarize_conversation(user_id, character_id)
 
-    if ENABLE_BACKGROUND_FACT_EXTRACTION and user_utterance and len(user_utterance) >= 10:
+    if ENABLE_BACKGROUND_FACT_EXTRACTION and _should_extract_facts_llm(user_id, user_utterance, fact_saved):
         if any(_is_provider_configured(p) for p in _PROVIDER_POOL):
             try:
                 existing = get_memories(user_id, character_id)
@@ -855,11 +1040,12 @@ async def generate_response(
         refusal = get_safe_refusal(char_name)
         return refusal, {"level_changed": False, "character_name": char_name, "avatar": character.get("avatar")}
 
+    fact_saved = False
     if user_utterance:
         if memory := extract_memory(user_utterance):
-            await asyncio.to_thread(save_memory, user_id, character["id"], memory)
+            fact_saved = bool(await asyncio.to_thread(save_memory, user_id, character["id"], memory))
         else:
-            await asyncio.to_thread(remember_message, user_id, character["id"], user_utterance)
+            fact_saved = bool(await asyncio.to_thread(remember_message, user_id, character["id"], user_utterance))
 
     # defer_maintenance=False(직접 호출/테스트)일 때만 기존과 호환되게 사전 요약 실행
     if not defer_maintenance:
@@ -958,9 +1144,20 @@ async def generate_response(
         needs_web_search=search_attempted,
         is_complex_search=is_complex_q,
     )
+    has_prefetched_context = bool(search_context or youtube_context or webpage_context)
+    needs_tools = bool(
+        re.search(
+            r"\d+\s*[+\-*/×÷%^]\s*\d+|계산|루트|제곱|퍼센트|비율|환산|몇\s*시|며칠|무슨\s*요일"
+            r"|기억|잊었|알람|리마인드|타이머|gif|움짤|코드|디버깅|알고리즘|계획|로드맵"
+            r"|하고\s*(?:알려|정리|검색|계산)|찾아서\s*(?:요약|비교|정리)",
+            user_utterance or original_message,
+            re.IGNORECASE,
+        )
+    ) or (not has_prefetched_context and turn_mode == "agent")
     use_agent_loop = bool(
         ENABLE_TOOL_CALLING
         and turn_mode == "agent"
+        and needs_tools
         and _request_generation is _ORIGINAL_REQUEST_GENERATION
         and search_web is _ORIGINAL_SEARCH_WEB
         and deep_search is _ORIGINAL_DEEP_SEARCH
@@ -990,7 +1187,11 @@ async def generate_response(
 
     can_evaluate = AffectionService.check_cooldown(user_id, character["id"])
     eval_text = user_utterance or ""
-    use_ai_eval = can_evaluate and bool(eval_text) and random.random() < 0.25
+    use_ai_eval = (
+        can_evaluate
+        and len(eval_text) >= 16
+        and random.random() < (0.15 if turn_mode == "fast" else 0.25)
+    )
     eval_coro = asyncio.to_thread(_ai_affection_delta, user_id, character, eval_text) if use_ai_eval else None
 
     prompt_kwargs: dict[str, object] = {}
@@ -1000,6 +1201,8 @@ async def generate_response(
         prompt_kwargs["webpage_context"] = webpage_context
     if channel_ctx:
         prompt_kwargs["channel_context"] = channel_ctx
+    if turn_mode == "fast" and not search_attempted and not youtube_context and not webpage_context and not effective_image_urls:
+        prompt_kwargs["compact_mode"] = True
 
     prompt_messages = await asyncio.to_thread(
         build_prompt,
@@ -1143,6 +1346,7 @@ async def generate_response(
         "response_text": response,
         "grounded": bool(search_context or youtube_context or webpage_context or tool_evidence),
         "raw_user_message": original_message,
+        "fact_saved": fact_saved,
     }
     if not defer_maintenance and ENABLE_EVAL_LOGGING and _request_generation is _ORIGINAL_REQUEST_GENERATION:
         try:

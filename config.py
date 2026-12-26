@@ -11,9 +11,9 @@ BASE_DIR = Path(__file__).resolve().parent
 DATABASE_PATH = BASE_DIR / "database" / "bot.db"  # 대화 기록·호감도가 저장되는 DB 파일 위치입니다.
 COMMAND_PREFIX = os.getenv("COMMAND_PREFIX", "!")
 
-# 제일 먼저 써 볼 AI 프로바이더입니다. upstage / groq / nvidia / openai / gemini / openrouter / huggingface / ollama 중에 고르면 됩니다.
-# 이 프로바이더가 막히면 나머지 키가 있는 프로바이더로 알아서 돌아가며 넘어갑니다.
-AI_PROVIDER = os.getenv("AI_PROVIDER", "groq").lower()
+# 제일 먼저 써 볼 AI 프로바이더입니다. gemini / groq / upstage / nvidia / openrouter / huggingface / ollama / openai 중에 고르면 됩니다.
+# (gemini 무료 티어는 분당 토큰 한도가 넉넉하고, 미설정 시 설정된 다른 무료 프로바이더로 자동 전환됩니다.)
+AI_PROVIDER = os.getenv("AI_PROVIDER", "gemini").lower()
 
 
 def _model_list(value: str) -> list[str]:
@@ -78,17 +78,20 @@ OLLAMA_MODELS = _model_list(OLLAMA_MODEL)
 # 대화 길이·기억 관련 설정입니다. 숫자를 키우면 더 많이 기억하지만 토큰(비용)도 늘어납니다.
 # ──────────────────────────────────────────────
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "100"))
-PROMPT_HISTORY_LIMIT = int(os.getenv("PROMPT_HISTORY_LIMIT", "30"))
+PROMPT_HISTORY_LIMIT = int(os.getenv("PROMPT_HISTORY_LIMIT", "24"))
+COMPACT_HISTORY_LIMIT = int(os.getenv("COMPACT_HISTORY_LIMIT", "10"))
 MAX_USER_INPUT_CHARS = int(os.getenv("MAX_USER_INPUT_CHARS", "1500"))  # 사용자가 한 번에 보낼 수 있는 글자 수입니다.
-MAX_CONTEXT_TOTAL_CHARS = int(os.getenv("MAX_CONTEXT_TOTAL_CHARS", "12000"))
+MAX_CONTEXT_TOTAL_CHARS = int(os.getenv("MAX_CONTEXT_TOTAL_CHARS", "10000"))
+COMPACT_CONTEXT_TOTAL_CHARS = int(os.getenv("COMPACT_CONTEXT_TOTAL_CHARS", "5200"))
 SUMMARY_TRIGGER_COUNT = int(os.getenv("SUMMARY_TRIGGER_COUNT", "60"))  # 대화가 이만큼 쌓이면 옛날 대화를 요약합니다.
 SUMMARY_KEEP_RECENT = int(os.getenv("SUMMARY_KEEP_RECENT", "20"))  # 요약할 때도 최근 대화는 이만큼 원문으로 남깁니다.
 MAX_MEMORY_ITEMS = int(os.getenv("MAX_MEMORY_ITEMS", "200"))
 MEMORY_PROMPT_TOP_K = int(os.getenv("MEMORY_PROMPT_TOP_K", "15"))
+COMPACT_MEMORY_TOP_K = int(os.getenv("COMPACT_MEMORY_TOP_K", "6"))
 KLIPY_API_KEY = os.getenv("KLIPY_API_KEY", "")
 MAX_CHARACTER_NAME_LENGTH = 50
-MAX_RESPONSE_TOKENS = int(os.getenv("MAX_RESPONSE_TOKENS", "700"))  # 일반 대화 최대 길이(토큰)입니다.
-DEEP_RESPONSE_TOKENS = int(os.getenv("DEEP_RESPONSE_TOKENS", "1400"))  # 추론/복합 분석 응답 최대 길이(토큰)입니다.
+MAX_RESPONSE_TOKENS = int(os.getenv("MAX_RESPONSE_TOKENS", "600"))  # 일반 대화 최대 길이(토큰)입니다.
+DEEP_RESPONSE_TOKENS = int(os.getenv("DEEP_RESPONSE_TOKENS", "1100"))  # 추론/복합 분석 응답 최대 길이(토큰)입니다.
 RESPONSE_TEMPERATURE = float(os.getenv("RESPONSE_TEMPERATURE", "0.85"))  # 잡담 답변의 자유도입니다. 사실 질문은 코드에서 0.2로 낮춥니다.
 CHAT_TEMPERATURE_CAP = float(os.getenv("CHAT_TEMPERATURE_CAP", "0.85"))
 DISCORD_GUILD_ID = int(os.getenv("DISCORD_GUILD_ID", "0"))

@@ -244,16 +244,16 @@ def save_memory(
     return True
 
 
-def remember_message(user_id: int, character_id: int, text: str) -> None:
+def remember_message(user_id: int, character_id: int, text: str) -> bool:
     """사용자 사실/취향/신상을 장기 기억에 저장한다.
     - 질문·단순 반박·일회성 잡담은 저장 보류
     - 정규화 후 동일 내용은 중복 저장 방지, 배타적 속성(거주지/직업 등)은 최신 사실로 대체
     """
     cleaned = _cleaned(text)
     if not cleaned or len(cleaned) > 300:
-        return
+        return False
     if _is_question(cleaned):
-        return
+        return False
 
     matched_priority = 0
     for priority, keywords in MEMORY_RULES:
@@ -268,18 +268,18 @@ def remember_message(user_id: int, character_id: int, text: str) -> None:
         matched_priority = 2
 
     if matched_priority == 0:
-        return
+        return False
 
     if matched_priority > 1 and _is_denial(cleaned):
-        return
+        return False
 
     if _is_ephemeral_only(cleaned, matched_priority):
-        return
+        return False
 
     cleaned_key = _normalized(cleaned)
     for row in db.get_memories(user_id, character_id, MAX_MEMORY_ITEMS):
         if _normalized(row["memory"]) == cleaned_key:
-            return
+            return False
 
     fact_key, is_exclusive = infer_fact_key(cleaned)
     db.add_memory(
@@ -291,6 +291,7 @@ def remember_message(user_id: int, character_id: int, text: str) -> None:
         fact_key=fact_key,
         supersede_same_fact_key=is_exclusive,
     )
+    return True
 
 
 def _korean_bigrams(text: str) -> set[str]:

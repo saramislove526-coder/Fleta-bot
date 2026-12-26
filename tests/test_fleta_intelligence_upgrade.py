@@ -59,6 +59,83 @@ class Step1HardeningAndRAMTests(unittest.TestCase):
             self.assertTrue(ai_service._is_provider_configured("groq"))
             self.assertEqual(ai_service._provider_keys("groq"), ["backup_k"])
 
+    def test_rate_limit_fails_over_to_second_model_on_same_key(self):
+        called_models: list[str] = []
+
+        def fake_raw(provider, messages, model=None, key_index=0, **kwargs):
+            called_models.append(f"{provider}:{model}#{key_index}")
+            if model == "m1":
+                raise ai_service.AIRateLimitError("tpm limit", retry_after=15.0)
+            return {"content": "두 번째 모델 응답 성공!", "tool_calls": [], "provider": provider, "model": model}
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": "single_key"}, clear=True), \
+             patch.dict(ai_service._PROVIDER_MODELS, {"groq": ["m1", "m2"]}), \
+             patch.object(ai_service, "_single_api_call_raw", side_effect=fake_raw):
+            ai_service._provider_cooldowns.clear()
+            ai_service._model_cooldowns.clear()
+            ai_service._rate_cooldowns.clear()
+            res = ai_service._request_chat_completion([{"role": "user", "content": "안녕"}])
+        self.assertEqual(res["content"], "두 번째 모델 응답 성공!")
+        self.assertEqual(called_models, ["groq:m1#0", "groq:m2#0"])
+
+    def test_413_payload_too_large_triggers_compact_retry(self):
+        calls: list[int] = []
+
+        def fake_raw(provider, messages, model=None, key_index=0, **kwargs):
+            total_chars = sum(len(str(m.get("content") or "")) for m in messages)
+            calls.append(total_chars)
+            if total_chars > 3000:
+                raise ai_service.AIRateLimitError("413 Request too large", payload_too_large=True)
+            return {"content": "경량 재시도 성공!", "tool_calls": [], "provider": provider, "model": model}
+
+        huge_messages = [
+            {"role": "system", "content": "S" * 2400},
+            *[{"role": "user" if i % 2 == 0 else "assistant", "content": "H" * 600} for i in range(10)],
+            {"role": "user", "content": "요약해줘 " + ("U" * 500)},
+        ]
+        with patch.dict(os.environ, {"GROQ_API_KEY": "single_key"}, clear=True), \
+             patch.dict(ai_service._PROVIDER_MODELS, {"groq": ["m1"]}), \
+             patch.object(ai_service, "_single_api_call_raw", side_effect=fake_raw):
+            ai_service._provider_cooldowns.clear()
+            ai_service._model_cooldowns.clear()
+            ai_service._rate_cooldowns.clear()
+            res = ai_service._request_chat_completion(huge_messages)
+        self.assertEqual(res["content"], "경량 재시도 성공!")
+        self.assertEqual(len(calls), 2)
+        self.assertLess(calls[1], calls[0])
+
+    def test_compact_mode_reduces_prompt_size_while_keeping_persona_state(self):
+        character = {
+            "id": 1, "name": "플레타", "description": "소개", "personality": "다정함",
+            "speech": "반말로 다정하게", "world": "일상", "honorific_policy": "banmal",
+        }
+        history = [{"role": "user" if i % 2 == 0 else "assistant", "content": "대화 " * 100, "timestamp": "2026-12-26 01:00:00"} for i in range(20)]
+        memories = [f"기억 {i} " + ("x" * 120) for i in range(15)]
+        with patch.object(prompt_builder.db, "get_conversation", side_effect=lambda u, c, lim: history[-lim:]), \
+             patch.object(prompt_builder.db, "get_summary", return_value="요약 " * 700), \
+             patch.object(prompt_builder.db, "get_user_preferences", return_value=[]), \
+             patch.object(prompt_builder, "get_memories", return_value=memories), \
+             patch.object(prompt_builder.AffectionService, "get", return_value=60), \
+             patch.object(prompt_builder.AffectionService, "get_level", return_value="친함"), \
+             patch.object(prompt_builder.MoodService, "get", return_value={"mood": "평온", "intensity": 50, "label": "🌿 평온", "guidance": "차분"}):
+            with patch.dict(os.environ, {}, clear=True):
+                full_msgs = prompt_builder.build_prompt(1, character, "뭐해?", compact_mode=False)
+                compact_msgs = prompt_builder.build_prompt(1, character, "뭐해?", compact_mode=True)
+        full_chars = sum(len(m["content"]) for m in full_msgs)
+        compact_chars = sum(len(m["content"]) for m in compact_msgs)
+        self.assertLess(compact_chars, full_chars * 0.7)
+        self.assertIn("Mood: 🌿 평온", compact_msgs[0]["content"])
+        self.assertIn("Always use natural Korean 반말", compact_msgs[0]["content"])
+
+    def test_background_fact_extraction_throttling_saves_tokens(self):
+        ai_service._FACT_EXTRACT_COOLDOWNS.clear()
+        self.assertFalse(ai_service._should_extract_facts_llm(101, "나는 고양이 키워요 아주 귀여워요", fact_saved=True))
+        self.assertFalse(ai_service._should_extract_facts_llm(101, "오늘 뭐해?", fact_saved=False))
+        self.assertFalse(ai_service._should_extract_facts_llm(101, "오늘 날씨가 꽤 쌀쌀한 것 같네", fact_saved=False))
+        self.assertTrue(ai_service._should_extract_facts_llm(101, "요즘 나는 퇴근하고 러닝하는 데 푹 빠져있어", fact_saved=False))
+        # 동일 유저 45초 이내 중복 추출 차단
+        self.assertFalse(ai_service._should_extract_facts_llm(101, "그리고 나는 주말마다 카페에서 코딩도 자주 해", fact_saved=False))
+
     def test_youtube_caches_capped_transcript(self):
         long_txt = "가" * 30000
         info = youtube_service.YouTubeVideoInfo(

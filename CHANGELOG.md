@@ -2,6 +2,14 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [Token Diet & Rate-Limit Resilience] - 2026-12-26
+### Fixed & Optimized
+- **모듈/키 단위 쿨다운 버그 수정 (`services/ai_service.py`)**: 429/413 한도 초과 시 키 전체를 잠그던 문제를 `(provider, model, key_index)` 단위 쿨다운 및 `retry-after` 헤더 파싱으로 분리해 동일 키의 예비 모델(`gpt-oss-20b` 등)과 타 프로바이더로 즉시 페일오버되도록 개선.
+- **413 / TPM 한도 초과 자동 경량 재시도 (`services/ai_service.py`)**: 토큰/크기 한도로 실패 시 시스템·히스토리·참고자료를 자동 축소한 경량 페이로드로 1회 즉시 재시도.
+- **일상 대화 프롬프트 다이어트 (`services/prompt_builder.py`, `config.py`)**: `compact_mode` 도입으로 일반 잡담 시 히스토리(10턴)·기억(6개)·요약(1,000자)·컨텍스트(5,200자)로 경량화하고 중복 타임라인/시스템 문구를 압축해 입력 토큰 대폭 절감.
+- **불필요한 중복 LLM 호출 차단 (`services/ai_service.py`, `services/memory.py`)**: 선조회된 검색/유튜브/웹페이지 근거가 충분한 경우 700토큰 도구 스키마 첨부 생략, 백그라운드 사실 추출(`_should_extract_facts_llm`)을 자기소개 단서 + 미저장 + 유저당 45초 쿨다운으로 제한, 백그라운드/도구 풀에서 고한도 무료 티어(`gemini` 등) 우선 배치.
+- **기본 프로바이더 조정 (`config.py`, `.env.example`)**: 기본 `AI_PROVIDER`를 분당 토큰 한도가 넉넉한 `gemini` 우선으로 전환(미설정 시 등록된 Groq 등 다른 무료 프로바이더 자동 선택).
+
 ## [Slash Command Cleanup] - 2026-12-26
 ### Removed
 - 일반 대화·도구 루프와 겹치거나 불필요한 슬래시 명령어 24개 정리(42개 → 18개):
