@@ -1,6 +1,7 @@
 import logging
 import random
 import re
+import threading
 from urllib.parse import quote
 import httpx
 from config import KLIPY_API_KEY
@@ -18,6 +19,33 @@ EXCLUDED_GIFS = {
     "https://static.klipy.com/ii/d7aec6f6f171607374b2065c836f92f4/ec/f3/OXB1QWhn.gif",
 }
 
+_HTTP_CLIENT: httpx.Client | None = None
+_HTTP_CLIENT_LOCK = threading.Lock()
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client(
+                headers=HEADERS,
+                follow_redirects=True,
+                timeout=6.0,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+        return _HTTP_CLIENT
+
+
+def close_gif_http_client() -> None:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+            try:
+                _HTTP_CLIENT.close()
+            except Exception:
+                pass
+            _HTTP_CLIENT = None
+
 
 def clean_search_term(term: str) -> str:
     """자연어 검색어에서 조사나 불필요한 요청 문구를 정제합니다."""
@@ -34,11 +62,13 @@ def search_gif(query: str, limit: int = 20) -> str | None:
     if not clean_q:
         return None
 
-    # 1. Klipy 공식 Search API 호출
-    api_key = KLIPY_API_KEY
-    api_url = f"https://api.klipy.com/api/v1/{api_key}/gifs/search?q={quote(clean_q)}&limit={limit}"
-    try:
-        with httpx.Client(headers=HEADERS, timeout=6.0) as client:
+    client = _get_http_client()
+
+    # 1. Klipy 공식 Search API 호출 (키가 설정된 경우에만 호출)
+    api_key = (KLIPY_API_KEY or "").strip()
+    if api_key:
+        api_url = f"https://api.klipy.com/api/v1/{api_key}/gifs/search?q={quote(clean_q)}&limit={limit}"
+        try:
             resp = client.get(api_url)
             if resp.status_code == 200:
                 data = resp.json()
@@ -55,20 +85,19 @@ def search_gif(query: str, limit: int = 20) -> str | None:
                         candidates.append(gif_url)
                 if candidates:
                     return random.choice(candidates[:8])
-    except Exception as err:
-        log.warning("Klipy API 호출 중 오류 (fallback 시도): %s", err)
+        except Exception as err:
+            log.warning("Klipy API 호출 중 오류 (fallback 시도): %s", err)
 
-    # 2. API 실패 시 Klipy 웹페이지 폴백 스크래핑
+    # 2. API 미설정 또는 실패 시 Klipy 웹페이지 폴백 스크래핑
     try:
         scrape_url = f"https://klipy.com/search/{quote(clean_q)}"
-        with httpx.Client(headers=HEADERS, follow_redirects=True, timeout=6.0) as client:
-            resp = client.get(scrape_url)
-            if resp.status_code == 200:
-                clean_text = resp.text.replace(r"\/", "/").replace('\\"', '"')
-                gifs = re.findall(r"https://static\.klipy\.com/ii/[^\s\"\'<>\\]+\.gif", clean_text)
-                valid_gifs = [g for g in dict.fromkeys(gifs) if g not in EXCLUDED_GIFS]
-                if valid_gifs:
-                    return random.choice(valid_gifs[:8])
+        resp = client.get(scrape_url)
+        if resp.status_code == 200:
+            clean_text = resp.text.replace(r"\/", "/").replace('\\"', '"')
+            gifs = re.findall(r"https://static\.klipy\.com/ii/[^\s\"\'<>\\]+\.gif", clean_text)
+            valid_gifs = [g for g in dict.fromkeys(gifs) if g not in EXCLUDED_GIFS]
+            if valid_gifs:
+                return random.choice(valid_gifs[:8])
     except Exception as err:
         log.warning("Klipy 스크래핑 폴백 오류: %s", err)
 

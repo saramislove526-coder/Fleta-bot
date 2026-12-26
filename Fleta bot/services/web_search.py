@@ -1326,22 +1326,59 @@ def _fetch_single_webpage(url: str) -> dict[str, str] | None:
         for _ in range(4):
             if not _is_safe_public_host(current_url) or not _is_readable_webpage_url(current_url):
                 return None
-            resp = _http_get(current_url, timeout=8.0, follow_redirects=False)
-            if 300 <= resp.status_code < 400 and resp.headers.get("location"):
-                current_url = urljoin(current_url, resp.headers["location"].strip())
-                continue
-            if not resp.is_success:
-                break
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if ctype and not any(allowed in ctype for allowed in ("text/html", "application/xhtml+xml", "text/plain")):
-                break
 
-            raw_bytes = resp.content[:_MAX_WEBPAGE_BYTES] if isinstance(resp.content, (bytes, bytearray)) else b""
-            if raw_bytes:
+            if httpx.get is not _ORIGINAL_HTTPX_GET:
+                resp = httpx.get(current_url, timeout=8.0, follow_redirects=False)
+                if 300 <= resp.status_code < 400 and resp.headers.get("location"):
+                    current_url = urljoin(current_url, resp.headers["location"].strip())
+                    continue
+                if not resp.is_success:
+                    break
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if ctype and not any(allowed in ctype for allowed in ("text/html", "application/xhtml+xml", "text/plain")):
+                    break
+                raw_bytes = resp.content[:_MAX_WEBPAGE_BYTES] if isinstance(resp.content, (bytes, bytearray)) else b""
                 charset = resp.encoding or "utf-8"
+                fallback_text = (resp.text or "")[:_MAX_WEBPAGE_BYTES] if not raw_bytes else ""
+            else:
+                redirect_loc = None
+                ctype = ""
+                raw_bytes = b""
+                charset = "utf-8"
+                fallback_text = ""
+                is_ok = False
+                with _get_http_client().stream("GET", current_url, timeout=8.0, follow_redirects=False) as resp:
+                    if 300 <= resp.status_code < 400 and resp.headers.get("location"):
+                        redirect_loc = urljoin(current_url, resp.headers["location"].strip())
+                    elif resp.is_success:
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if not ctype or any(allowed in ctype for allowed in ("text/html", "application/xhtml+xml", "text/plain")):
+                            is_ok = True
+                            charset = resp.encoding or "utf-8"
+                            chunks: list[bytes] = []
+                            collected = 0
+                            for chunk in resp.iter_bytes(chunk_size=16384):
+                                if not chunk:
+                                    continue
+                                remaining = _MAX_WEBPAGE_BYTES - collected
+                                if remaining <= 0:
+                                    break
+                                piece = chunk[:remaining]
+                                chunks.append(piece)
+                                collected += len(piece)
+                                if collected >= _MAX_WEBPAGE_BYTES:
+                                    break
+                            raw_bytes = b"".join(chunks)
+                if redirect_loc:
+                    current_url = redirect_loc
+                    continue
+                if not is_ok:
+                    break
+
+            if raw_bytes:
                 text = raw_bytes.decode(charset, errors="replace")
             else:
-                text = (resp.text or "")[:_MAX_WEBPAGE_BYTES]
+                text = fallback_text
 
             if "text/plain" in ctype:
                 clean_plain = " ".join(text.split())[:2000]

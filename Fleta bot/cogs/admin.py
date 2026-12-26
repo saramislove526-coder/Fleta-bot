@@ -1,3 +1,4 @@
+import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -8,7 +9,8 @@ from utils.sync import clear_obsolete_global, sync_guild
 
 
 class Admin(commands.Cog):
-    def __init__(self, bot): self.bot = bot
+    def __init__(self, bot):
+        self.bot = bot
 
     @app_commands.command(name="sync", description="슬래시 명령어를 동기화합니다. (관리자)")
     @app_commands.checks.has_permissions(administrator=True)
@@ -31,39 +33,51 @@ class Admin(commands.Cog):
             synced = await self.bot.tree.sync()
             await interaction.followup.send(f"명령어 {len(synced)}개를 글로벌로 동기화했습니다.", ephemeral=True)
 
-    @app_commands.command(name="set_log_channel", description="공개 캐릭터 공지/로그 채널을 설정합니다.")
+    @app_commands.command(name="set_log_channel", description="현재 서버의 공개 캐릭터 공지/로그 채널을 설정합니다.")
+    @app_commands.guild_only()
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(channel="공개 캐릭터 게시용 포럼 채널을 선택하세요.")
     async def set_log_channel(self, interaction, channel: discord.ForumChannel = None):
         await interaction.response.defer(ephemeral=True)
+        if interaction.guild is None:
+            await interaction.followup.send("서버에서만 설정할 수 있습니다.", ephemeral=True)
+            return
         if channel is None:
-            db.set_setting("public_character_channel_id", "")
-            await interaction.followup.send("공개 캐릭터 포럼 채널 설정을 삭제했습니다.", ephemeral=True)
+            await asyncio.to_thread(db.set_public_character_channel_id, interaction.guild.id, "")
+            await interaction.followup.send("이 서버의 공개 캐릭터 포럼 채널 설정을 삭제했습니다.", ephemeral=True)
             return
 
-        db.set_setting("public_character_channel_id", str(channel.id))
-        await interaction.followup.send(f"공개 캐릭터 포럼 채널을 {channel.mention}(으)로 설정했습니다.", ephemeral=True)
+        await asyncio.to_thread(db.set_public_character_channel_id, interaction.guild.id, str(channel.id))
+        await interaction.followup.send(f"이 서버의 공개 캐릭터 포럼 채널을 {channel.mention}(으)로 설정했습니다.", ephemeral=True)
 
-    @app_commands.command(name="set_chat_log_channel", description="대화 로그를 보낼 채널을 설정합니다.")
+    @app_commands.command(name="set_chat_log_channel", description="현재 서버의 대화 로그를 보낼 채널을 설정합니다.")
+    @app_commands.guild_only()
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(channel="대화 로그를 보낼 텍스트 채널을 선택하세요. 비워두면 해제합니다.")
     async def set_chat_log_channel(self, interaction, channel: discord.TextChannel = None):
         await interaction.response.defer(ephemeral=True)
+        if interaction.guild is None:
+            await interaction.followup.send("서버에서만 설정할 수 있습니다.", ephemeral=True)
+            return
         if channel is None:
-            db.set_setting("chat_log_channel_id", "")
-            await interaction.followup.send("대화 로그 채널 설정을 해제했습니다.", ephemeral=True)
+            await asyncio.to_thread(db.set_chat_log_channel_id, interaction.guild.id, "")
+            await interaction.followup.send("이 서버의 대화 로그 채널 설정을 해제했습니다.", ephemeral=True)
             return
 
-        db.set_setting("chat_log_channel_id", str(channel.id))
-        await interaction.followup.send(f"대화 로그 채널을 {channel.mention}(으)로 설정했습니다.", ephemeral=True)
+        await asyncio.to_thread(db.set_chat_log_channel_id, interaction.guild.id, str(channel.id))
+        await interaction.followup.send(f"이 서버의 대화 로그 채널을 {channel.mention}(으)로 설정했습니다.", ephemeral=True)
 
-    @app_commands.command(name="log_channel", description="현재 설정된 공개 캐릭터 포럼 채널을 확인합니다.")
+    @app_commands.command(name="log_channel", description="현재 서버에 설정된 공개 캐릭터 포럼 채널을 확인합니다.")
+    @app_commands.guild_only()
     @app_commands.checks.has_permissions(administrator=True)
     async def log_channel(self, interaction):
         await interaction.response.defer(ephemeral=True)
-        channel_id = db.get_setting("public_character_channel_id", "")
+        if interaction.guild is None:
+            await interaction.followup.send("서버에서만 확인할 수 있습니다.", ephemeral=True)
+            return
+        channel_id = await asyncio.to_thread(db.get_public_character_channel_id, interaction.guild.id)
         if not channel_id:
-            await interaction.followup.send("현재 설정된 공개 캐릭터 포럼 채널이 없습니다.", ephemeral=True)
+            await interaction.followup.send("현재 서버에 설정된 공개 캐릭터 포럼 채널이 없습니다.", ephemeral=True)
             return
 
         try:
@@ -89,15 +103,19 @@ class Admin(commands.Cog):
 
         await interaction.followup.send(f"현재 공개 캐릭터 포럼 채널은 <#{channel_id_int}>입니다.", ephemeral=True)
 
-    @app_commands.command(name="chat_log_channel", description="현재 설정된 대화 로그 채널을 확인합니다.")
+    @app_commands.command(name="chat_log_channel", description="현재 서버에 설정된 대화 로그 채널을 확인합니다.")
+    @app_commands.guild_only()
     @app_commands.checks.has_permissions(administrator=True)
     async def chat_log_channel(self, interaction):
         await interaction.response.defer(ephemeral=True)
-        channel_id = db.get_setting("chat_log_channel_id", "")
-        if not channel_id:
-            await interaction.followup.send("현재 설정된 대화 로그 채널이 없습니다.", ephemeral=True)
+        if interaction.guild is None:
+            await interaction.followup.send("서버에서만 확인할 수 있습니다.", ephemeral=True)
             return
-        await interaction.followup.send(f"현재 대화 로그 채널은 <#{channel_id}>입니다.", ephemeral=True)
+        channel_id = await asyncio.to_thread(db.get_chat_log_channel_id, interaction.guild.id)
+        if not channel_id:
+            await interaction.followup.send("현재 서버에 설정된 대화 로그 채널이 없습니다.", ephemeral=True)
+            return
+        await interaction.followup.send(f"현재 서버의 대화 로그 채널은 <#{channel_id}>입니다.", ephemeral=True)
 
     @commands.hybrid_command(name="호출설정", description="플레타 이름 호출 자동 응답을 켜거나 끕니다.")
     @app_commands.guild_only()
@@ -113,7 +131,7 @@ class Admin(commands.Cog):
             return
 
         if state is None:
-            enabled = db.get_chat_trigger_enabled(ctx.guild.id)
+            enabled = await asyncio.to_thread(db.get_chat_trigger_enabled, ctx.guild.id)
             await ctx.send(
                 f"🔔 현재 플레타 이름 호출 자동 응답: **{'ON' if enabled else 'OFF'}**",
                 ephemeral=ephemeral,
@@ -129,7 +147,7 @@ class Admin(commands.Cog):
             await ctx.send("서버 관리자만 설정을 변경할 수 있습니다.", ephemeral=ephemeral)
             return
 
-        db.set_chat_trigger_enabled(ctx.guild.id, state == "on")
+        await asyncio.to_thread(db.set_chat_trigger_enabled, ctx.guild.id, state == "on")
         await ctx.send(
             f"✅ 플레타 이름 호출 자동 응답: **{state.upper()}**"
             "\n봇 멘션과 답장 기능은 그대로 사용할 수 있습니다.",
@@ -161,6 +179,23 @@ class Admin(commands.Cog):
             raise
         await self.bot.close()
 
+    @app_commands.command(name="eval", description="Fleta 품질 오프라인 자가 평가를 실행합니다. (관리자)")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def eval_command(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        from services.eval_suite import run_offline_eval
+        report = await asyncio.to_thread(run_offline_eval)
+        lines = [
+            f"{'✅' if c['passed'] else '❌'} `{c['name']}` — {c['detail']}"
+            for c in report["cases"]
+        ]
+        embed = discord.Embed(
+            title=f"🧪 Fleta 오프라인 평가 ({report['passed']}/{report['total']})",
+            description="\n".join(lines)[:4000],
+            color=discord.Color.green() if report["failed"] == 0 else discord.Color.orange(),
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
     @restart.error
     async def restart_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         if isinstance(error, app_commands.MissingPermissions):
@@ -176,4 +211,5 @@ class Admin(commands.Cog):
             raise error
 
 
-async def setup(bot): await bot.add_cog(Admin(bot))
+async def setup(bot):
+    await bot.add_cog(Admin(bot))

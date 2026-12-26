@@ -26,13 +26,18 @@ logging.basicConfig(
 log = logging.getLogger("Bot")
 
 
-intents = discord.Intents.all()
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = False
+intents.presences = False
 
 
 bot = commands.Bot(
     command_prefix=COMMAND_PREFIX,
     intents=intents,
     help_command=None,
+    max_messages=200,
+    member_cache_flags=discord.MemberCacheFlags.none(),
     allowed_mentions=discord.AllowedMentions(
         everyone=False,
         roles=False,
@@ -96,12 +101,21 @@ async def load_cogs():
 
 
 async def main():
+    from config import AUTO_DB_BACKUP
     from database.database import db
     from services.ai_service import close_http_client
+    from services.gif_service import close_gif_http_client
     from services.web_search import close_search_http_client
+    from services.youtube_service import close_youtube_http_client
 
     try:
         async with bot:
+            # 기본 공식 플레타 캐릭터가 없으면 시드
+            try:
+                await asyncio.to_thread(db.ensure_official_fleta_character)
+            except Exception:
+                log.exception("Failed to ensure official Fleta character")
+
             await load_cogs()
 
             token = os.getenv("DISCORD_BOT_TOKEN")
@@ -122,7 +136,14 @@ async def main():
     finally:
         close_http_client()
         close_search_http_client()
-        db.close_thread_connection()
+        close_youtube_http_client()
+        close_gif_http_client()
+        if AUTO_DB_BACKUP:
+            try:
+                db.backup_database()
+            except Exception:
+                log.exception("Shutdown DB backup failed")
+        db.close_all_connections()
 
     if getattr(bot, "_restart_requested", False):
         os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])

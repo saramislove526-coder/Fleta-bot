@@ -312,6 +312,39 @@ def _set_cached(video_id: str, info: YouTubeVideoInfo) -> None:
             _CACHE.popitem(last=False)
 
 
+_ORIGINAL_HTTPX_CLIENT = httpx.Client
+_HTTP_CLIENT: httpx.Client | None = None
+_HTTP_CLIENT_LOCK = threading.Lock()
+try:
+    from config import MAX_CACHED_TRANSCRIPT_CHARS
+except Exception:
+    MAX_CACHED_TRANSCRIPT_CHARS = 16000
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = _ORIGINAL_HTTPX_CLIENT(
+                headers=_HEADERS,
+                follow_redirects=True,
+                timeout=10.0,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            )
+        return _HTTP_CLIENT
+
+
+def close_youtube_http_client() -> None:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+            try:
+                _HTTP_CLIENT.close()
+            except Exception:
+                pass
+            _HTTP_CLIENT = None
+
+
 def _extract_player_response_from_html(page_html: str) -> dict | None:
     match = re.search(
         r"ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;\s*(?:var|const|let|</script>)",
@@ -323,6 +356,136 @@ def _extract_player_response_from_html(page_html: str) -> dict | None:
         return json.loads(match.group(1))
     except ValueError:
         return None
+
+
+def _fetch_with_client(client: httpx.Client, video_id: str, canonical_url: str, thumbnail_url: str, is_short: bool) -> YouTubeVideoInfo:
+    title = ""
+    author = ""
+    duration_seconds = 0
+    description = ""
+    is_live = False
+    transcript = ""
+    transcript_language = ""
+    unavailable_reason = ""
+
+    watch_html = ""
+    innertube_key = ""
+    player_data = None
+
+    try:
+        watch_resp = client.get(f"{canonical_url}&hl=ko")
+        if watch_resp.is_success:
+            watch_html = watch_resp.text
+            key_m = re.search(r'"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"', watch_html)
+            if key_m:
+                innertube_key = key_m.group(1)
+            player_data = _extract_player_response_from_html(watch_html)
+    except httpx.HTTPError as err:
+        log.debug("YouTube watch page fetch error (%s): %s", video_id, err)
+
+    # Innertube ANDROID 클라이언트는 자막 본문 URL이 안정적으로 동작한다.
+    android_data = None
+    if innertube_key:
+        try:
+            ir = client.post(
+                f"https://www.youtube.com/youtubei/v1/player?key={innertube_key}",
+                json={
+                    "context": {
+                        "client": {
+                            "clientName": "ANDROID",
+                            "clientVersion": "20.10.38",
+                            "hl": "ko",
+                            "gl": "KR",
+                        }
+                    },
+                    "videoId": video_id,
+                },
+                headers={"Content-Type": "application/json"},
+            )
+            if ir.is_success:
+                android_data = ir.json()
+        except (httpx.HTTPError, ValueError) as err:
+            log.debug("YouTube innertube player error (%s): %s", video_id, err)
+
+    candidates = [d for d in (android_data, player_data) if isinstance(d, dict)]
+    ok_candidates = [
+        d for d in candidates
+        if d.get("playabilityStatus", {}).get("status") == "OK" or bool(d.get("videoDetails"))
+    ]
+    active_data = ok_candidates[0] if ok_candidates else (candidates[0] if candidates else None)
+
+    if isinstance(active_data, dict):
+        playability = active_data.get("playabilityStatus", {})
+        if not ok_candidates and playability.get("status") in ("ERROR", "LOGIN_REQUIRED", "UNPLAYABLE"):
+            unavailable_reason = _clean_text(playability.get("reason") or playability.get("status"))
+
+        merged_vd: dict = {}
+        for cand in reversed(ok_candidates or [active_data]):
+            vd_part = cand.get("videoDetails")
+            if isinstance(vd_part, dict):
+                merged_vd.update({k: v for k, v in vd_part.items() if v not in (None, "")})
+
+        title = _clean_text(merged_vd.get("title") or "")
+        author = _clean_text(merged_vd.get("author") or "")
+        description = _clean_text(merged_vd.get("shortDescription") or "")
+        is_live = bool(merged_vd.get("isLiveContent"))
+        try:
+            duration_seconds = int(merged_vd.get("lengthSeconds") or 0)
+        except (ValueError, TypeError):
+            duration_seconds = 0
+
+        for cand in (ok_candidates or [active_data]):
+            tracks = (
+                cand.get("captions", {})
+                .get("playerCaptionsTracklistRenderer", {})
+                .get("captionTracks", [])
+            )
+            track = _pick_caption_track(tracks)
+            if track and isinstance(track.get("baseUrl"), str) and _is_allowed_caption_url(track["baseUrl"]):
+                try:
+                    cap_resp = client.get(track["baseUrl"])
+                    if cap_resp.is_success and cap_resp.text.strip():
+                        parsed_transcript = _clean_text(_parse_caption_body(cap_resp.text))
+                        if parsed_transcript:
+                            transcript = _sample_transcript(parsed_transcript, MAX_CACHED_TRANSCRIPT_CHARS)
+                            transcript_language = str(track.get("languageCode") or "")
+                            break
+                except httpx.HTTPError as err:
+                    log.debug("YouTube caption fetch error (%s): %s", video_id, err)
+
+    # 메타데이터가 비어 있으면 oEmbed 폴백
+    if not title:
+        try:
+            oe = client.get(
+                f"https://www.youtube.com/oembed?url={canonical_url}&format=json",
+                timeout=6.0,
+            )
+            if oe.is_success:
+                oe_data = oe.json()
+                title = _clean_text(oe_data.get("title") or "")
+                author = author or _clean_text(oe_data.get("author_name") or "")
+                if oe_data.get("thumbnail_url"):
+                    thumbnail_url = str(oe_data["thumbnail_url"])
+        except (httpx.HTTPError, ValueError):
+            pass
+
+    if not title and not transcript and not unavailable_reason:
+        unavailable_reason = "비공개 또는 접근할 수 없는 영상"
+
+    return YouTubeVideoInfo(
+        video_id=video_id,
+        url=canonical_url,
+        title=title,
+        author=author,
+        duration_seconds=duration_seconds,
+        description=description[:2000],
+        transcript=transcript,
+        transcript_language=transcript_language,
+        thumbnail_url=thumbnail_url,
+        is_live=is_live,
+        is_short=is_short,
+        unavailable_reason=unavailable_reason,
+    )
 
 
 def fetch_youtube_video(url: str) -> YouTubeVideoInfo | None:
@@ -338,140 +501,32 @@ def fetch_youtube_video(url: str) -> YouTubeVideoInfo | None:
 
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
     thumbnail_url = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-    title = ""
-    author = ""
-    duration_seconds = 0
-    description = ""
-    is_live = False
-    transcript = ""
-    transcript_language = ""
-    unavailable_reason = ""
+    info: YouTubeVideoInfo | None = None
 
     try:
-        with httpx.Client(headers=_HEADERS, follow_redirects=True, timeout=10.0) as client:
-            watch_html = ""
-            innertube_key = ""
-            player_data = None
-
-            try:
-                watch_resp = client.get(f"{canonical_url}&hl=ko")
-                if watch_resp.is_success:
-                    watch_html = watch_resp.text
-                    key_m = re.search(r'"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"', watch_html)
-                    if key_m:
-                        innertube_key = key_m.group(1)
-                    player_data = _extract_player_response_from_html(watch_html)
-            except httpx.HTTPError as err:
-                log.debug("YouTube watch page fetch error (%s): %s", video_id, err)
-
-            # Innertube ANDROID 클라이언트는 자막 본문 URL이 안정적으로 동작한다.
-            android_data = None
-            if innertube_key:
-                try:
-                    ir = client.post(
-                        f"https://www.youtube.com/youtubei/v1/player?key={innertube_key}",
-                        json={
-                            "context": {
-                                "client": {
-                                    "clientName": "ANDROID",
-                                    "clientVersion": "20.10.38",
-                                    "hl": "ko",
-                                    "gl": "KR",
-                                }
-                            },
-                            "videoId": video_id,
-                        },
-                        headers={"Content-Type": "application/json"},
-                    )
-                    if ir.is_success:
-                        android_data = ir.json()
-                except (httpx.HTTPError, ValueError) as err:
-                    log.debug("YouTube innertube player error (%s): %s", video_id, err)
-
-            candidates = [d for d in (android_data, player_data) if isinstance(d, dict)]
-            ok_candidates = [
-                d for d in candidates
-                if d.get("playabilityStatus", {}).get("status") == "OK" or bool(d.get("videoDetails"))
-            ]
-            active_data = ok_candidates[0] if ok_candidates else (candidates[0] if candidates else None)
-
-            if isinstance(active_data, dict):
-                playability = active_data.get("playabilityStatus", {})
-                if not ok_candidates and playability.get("status") in ("ERROR", "LOGIN_REQUIRED", "UNPLAYABLE"):
-                    unavailable_reason = _clean_text(playability.get("reason") or playability.get("status"))
-
-                merged_vd: dict = {}
-                for cand in reversed(ok_candidates or [active_data]):
-                    vd_part = cand.get("videoDetails")
-                    if isinstance(vd_part, dict):
-                        merged_vd.update({k: v for k, v in vd_part.items() if v not in (None, "")})
-
-                title = _clean_text(merged_vd.get("title") or "")
-                author = _clean_text(merged_vd.get("author") or "")
-                description = _clean_text(merged_vd.get("shortDescription") or "")
-                is_live = bool(merged_vd.get("isLiveContent"))
-                try:
-                    duration_seconds = int(merged_vd.get("lengthSeconds") or 0)
-                except (ValueError, TypeError):
-                    duration_seconds = 0
-
-                for cand in (ok_candidates or [active_data]):
-                    tracks = (
-                        cand.get("captions", {})
-                        .get("playerCaptionsTracklistRenderer", {})
-                        .get("captionTracks", [])
-                    )
-                    track = _pick_caption_track(tracks)
-                    if track and isinstance(track.get("baseUrl"), str) and _is_allowed_caption_url(track["baseUrl"]):
-                        try:
-                            cap_resp = client.get(track["baseUrl"])
-                            if cap_resp.is_success and cap_resp.text.strip():
-                                parsed_transcript = _clean_text(_parse_caption_body(cap_resp.text))
-                                if parsed_transcript:
-                                    transcript = parsed_transcript
-                                    transcript_language = str(track.get("languageCode") or "")
-                                    break
-                        except httpx.HTTPError as err:
-                            log.debug("YouTube caption fetch error (%s): %s", video_id, err)
-
-            # 메타데이터가 비어 있으면 oEmbed 폴백
-            if not title:
-                try:
-                    oe = client.get(
-                        f"https://www.youtube.com/oembed?url={canonical_url}&format=json",
-                        timeout=6.0,
-                    )
-                    if oe.is_success:
-                        oe_data = oe.json()
-                        title = _clean_text(oe_data.get("title") or "")
-                        author = author or _clean_text(oe_data.get("author_name") or "")
-                        if oe_data.get("thumbnail_url"):
-                            thumbnail_url = str(oe_data["thumbnail_url"])
-                except (httpx.HTTPError, ValueError):
-                    pass
+        if httpx.Client is not _ORIGINAL_HTTPX_CLIENT:
+            with httpx.Client(headers=_HEADERS, follow_redirects=True, timeout=10.0) as client:
+                info = _fetch_with_client(client, video_id, canonical_url, thumbnail_url, is_short)
+        else:
+            info = _fetch_with_client(_get_http_client(), video_id, canonical_url, thumbnail_url, is_short)
     except Exception as err:
         log.warning("YouTube video fetch failed (%s): %s", video_id, err)
-        if not unavailable_reason:
-            unavailable_reason = "일시적 조회 실패"
+        info = YouTubeVideoInfo(
+            video_id=video_id,
+            url=canonical_url,
+            title="",
+            author="",
+            duration_seconds=0,
+            description="",
+            transcript="",
+            transcript_language="",
+            thumbnail_url=thumbnail_url,
+            is_live=False,
+            is_short=is_short,
+            unavailable_reason="일시적 조회 실패",
+        )
 
-    if not title and not transcript and not unavailable_reason:
-        unavailable_reason = "비공개 또는 접근할 수 없는 영상"
-
-    info = YouTubeVideoInfo(
-        video_id=video_id,
-        url=canonical_url,
-        title=title,
-        author=author,
-        duration_seconds=duration_seconds,
-        description=description,
-        transcript=transcript,
-        transcript_language=transcript_language,
-        thumbnail_url=thumbnail_url,
-        is_live=is_live,
-        is_short=is_short,
-        unavailable_reason=unavailable_reason,
-    )
-    if title or transcript:
+    if info and (info.title or info.transcript):
         _set_cached(video_id, info)
     return info
 

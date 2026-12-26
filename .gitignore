@@ -24,3 +24,9 @@ Thumbs.db
 database/*.db
 database/*.db-shm
 database/*.db-wal
+database/backups/
+Fleta bot/database/*.db
+Fleta bot/database/*.db-shm
+Fleta bot/database/*.db-wal
+Fleta bot/database/backups/
+exports/

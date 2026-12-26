@@ -13,7 +13,7 @@ COMMAND_PREFIX = os.getenv("COMMAND_PREFIX", "!")
 
 # 제일 먼저 써 볼 AI 프로바이더입니다. upstage / groq / nvidia / openai / gemini / openrouter / huggingface / ollama 중에 고르면 됩니다.
 # 이 프로바이더가 막히면 나머지 키가 있는 프로바이더로 알아서 돌아가며 넘어갑니다.
-AI_PROVIDER = os.getenv("AI_PROVIDER", "upstage").lower()
+AI_PROVIDER = os.getenv("AI_PROVIDER", "groq").lower()
 
 
 def _model_list(value: str) -> list[str]:
@@ -40,7 +40,7 @@ NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "meta/llama-3.2-11b-vision-instruct,met
 NVIDIA_MODELS = _model_list(NVIDIA_MODEL)
 NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
-# Groq입니다. 무료 한도가 넉넉하고 응답이 빨라서 예비용으로 좋습니다.
+# Groq입니다. 무료 한도가 넉넉하고 응답이 빨라서 기본/예비용으로 좋습니다.
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b")
 GROQ_MODELS = _model_list(GROQ_MODEL)
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -61,6 +61,7 @@ HUGGINGFACE_MODELS = _model_list(HUGGINGFACE_MODEL)
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 GEMINI_MODELS = _model_list(GEMINI_MODEL)
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+GEMINI_EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
 
 # OpenRouter입니다. 무료 티어가 있고, OPENROUTER_API_KEY를 넣어야 후보에 들어갑니다.
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-oss-20b:free")
@@ -82,11 +83,14 @@ MAX_USER_INPUT_CHARS = int(os.getenv("MAX_USER_INPUT_CHARS", "1500"))  # 사용�
 MAX_CONTEXT_TOTAL_CHARS = int(os.getenv("MAX_CONTEXT_TOTAL_CHARS", "12000"))
 SUMMARY_TRIGGER_COUNT = int(os.getenv("SUMMARY_TRIGGER_COUNT", "60"))  # 대화가 이만큼 쌓이면 옛날 대화를 요약합니다.
 SUMMARY_KEEP_RECENT = int(os.getenv("SUMMARY_KEEP_RECENT", "20"))  # 요약할 때도 최근 대화는 이만큼 원문으로 남깁니다.
-MAX_MEMORY_ITEMS = int(os.getenv("MAX_MEMORY_ITEMS", "100"))
+MAX_MEMORY_ITEMS = int(os.getenv("MAX_MEMORY_ITEMS", "200"))
+MEMORY_PROMPT_TOP_K = int(os.getenv("MEMORY_PROMPT_TOP_K", "15"))
 KLIPY_API_KEY = os.getenv("KLIPY_API_KEY", "")
 MAX_CHARACTER_NAME_LENGTH = 50
-MAX_RESPONSE_TOKENS = int(os.getenv("MAX_RESPONSE_TOKENS", "700"))  # 답변 최대 길이(토큰)입니다.
+MAX_RESPONSE_TOKENS = int(os.getenv("MAX_RESPONSE_TOKENS", "700"))  # 일반 대화 최대 길이(토큰)입니다.
+DEEP_RESPONSE_TOKENS = int(os.getenv("DEEP_RESPONSE_TOKENS", "1400"))  # 추론/복합 분석 응답 최대 길이(토큰)입니다.
 RESPONSE_TEMPERATURE = float(os.getenv("RESPONSE_TEMPERATURE", "0.85"))  # 잡담 답변의 자유도입니다. 사실 질문은 코드에서 0.2로 낮춥니다.
+CHAT_TEMPERATURE_CAP = float(os.getenv("CHAT_TEMPERATURE_CAP", "0.85"))
 DISCORD_GUILD_ID = int(os.getenv("DISCORD_GUILD_ID", "0"))
 PUBLIC_CHARACTER_CHANNEL_ID = int(os.getenv("PUBLIC_CHARACTER_CHANNEL_ID", "0"))
 CHAT_TRIGGER = os.getenv("CHAT_TRIGGER", "플레타")  # 메시지를 이 이름으로 시작하면 봇이 대답합니다.
@@ -95,6 +99,19 @@ CONVERSATION_TIMEOUT_SECONDS = int(os.getenv("CONVERSATION_TIMEOUT_SECONDS", "30
 AUTO_WEB_SEARCH = os.getenv("AUTO_WEB_SEARCH", "true").lower() == "true"
 # 비교·분석·교차검증 같은 복잡한 질문은 다중 검색→결과 검토→보완 열람을 자동 수행합니다.
 AUTO_DEEP_SEARCH = os.getenv("AUTO_DEEP_SEARCH", "true").lower() == "true"
+
+# Fleta Intelligence 확장 옵션 (무료 스택 · 512MB RAM 최적화 기본값)
+ENABLE_TOOL_CALLING = os.getenv("ENABLE_TOOL_CALLING", "true").lower() == "true"
+MAX_AGENT_STEPS = int(os.getenv("MAX_AGENT_STEPS", "4"))
+ENABLE_REMOTE_EMBEDDINGS = os.getenv("ENABLE_REMOTE_EMBEDDINGS", "true").lower() == "true"
+ENABLE_BACKGROUND_FACT_EXTRACTION = os.getenv("ENABLE_BACKGROUND_FACT_EXTRACTION", "true").lower() == "true"
+CHANNEL_CONTEXT_ENABLED = os.getenv("CHANNEL_CONTEXT_ENABLED", "true").lower() == "true"
+FEEDBACK_BUTTONS_ENABLED = os.getenv("FEEDBACK_BUTTONS_ENABLED", "true").lower() == "true"
+ENABLE_STREAMING_EDIT = os.getenv("ENABLE_STREAMING_EDIT", "false").lower() == "true"
+AUTO_TASK_LOOP_ENABLED = os.getenv("AUTO_TASK_LOOP_ENABLED", "true").lower() == "true"
+ENABLE_EVAL_LOGGING = os.getenv("ENABLE_EVAL_LOGGING", "true").lower() == "true"
+AUTO_DB_BACKUP = os.getenv("AUTO_DB_BACKUP", "true").lower() == "true"
+MAX_CACHED_TRANSCRIPT_CHARS = int(os.getenv("MAX_CACHED_TRANSCRIPT_CHARS", "16000"))
 
 # 유휴 상태 자동 대화 주제입니다. 도배 방지를 위해 기본은 꺼 둡니다.
 IDLE_TOPIC_ENABLED = os.getenv("IDLE_TOPIC_ENABLED", "false").lower() == "true"

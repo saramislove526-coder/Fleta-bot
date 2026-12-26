@@ -49,7 +49,7 @@ async def create_topic_starter(user_id: int, character) -> str | None:
         f"{topic_block}"
     )
     try:
-        messages = build_prompt(user_id, character, instruction)
+        messages = await asyncio.to_thread(build_prompt, user_id, character, instruction)
         starter = await asyncio.to_thread(_request_generation, messages)
     except Exception:
         log.exception("Failed to generate idle topic starter")
@@ -58,5 +58,5 @@ async def create_topic_starter(user_id: int, character) -> str | None:
     starter = (starter or "").strip()
     if not starter:
         return None
-    db.add_conversation(user_id, character["id"], "assistant", starter)
+    await asyncio.to_thread(db.add_conversation, user_id, character["id"], "assistant", starter)
     return starter[:1500]

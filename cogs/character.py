@@ -1,6 +1,7 @@
-import re
-import os
+import asyncio
 import logging
+import os
+import re
 from urllib.parse import urlparse
 
 import discord
@@ -31,17 +32,16 @@ class PublicCharacterSelectView(discord.ui.View):
     def __init__(self, character_id: int):
         super().__init__(timeout=None)
         self.character_id = character_id
-        # 재시작 후에도 버튼이 동작하려면 고유 custom_id가 필요함
         self.select_character.custom_id = f"public_character_select:{character_id}"
 
     @discord.ui.button(label="이 캐릭터 선택", style=discord.ButtonStyle.primary)
     async def select_character(self, interaction: discord.Interaction, button: discord.ui.Button):
-        character = db.get_character(self.character_id)
+        character = await asyncio.to_thread(db.get_character, self.character_id)
         if not character:
             await interaction.response.send_message("죄송합니다. 이 캐릭터를 찾을 수 없습니다.", ephemeral=True)
             return
 
-        db.set_selected_character(interaction.user.id, self.character_id)
+        await asyncio.to_thread(db.set_selected_character, interaction.user.id, self.character_id)
         await interaction.response.send_message(
             f"✅ **{character['name']}** 캐릭터를 선택했습니다. 이제 일반 채팅으로 대화하세요.",
             ephemeral=True,
@@ -54,31 +54,33 @@ class Character(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._runtime_public_channel_id: int | None = None
+        self._views_registered = False
 
     @commands.Cog.listener()
     async def on_ready(self):
-        # 봇 재시작 후에도 기존 포럼 게시물의 "이 캐릭터 선택" 버튼이 동작하도록 영구 뷰 재등록
+        if self._views_registered:
+            return
         try:
-            for row in db.get_public_characters_with_threads():
+            rows = await asyncio.to_thread(db.get_public_characters_with_threads)
+            for row in rows:
                 self.bot.add_view(PublicCharacterSelectView(row["id"]))
+            self._views_registered = True
         except Exception:
             log.exception("Failed to re-register persistent public character views")
 
-    def _get_public_character_channel_id(self) -> int:
+    def _get_public_character_channel_id(self, guild_id: int | None = None) -> int:
         if self._runtime_public_channel_id is not None:
             return self._runtime_public_channel_id
 
-        # 1. DB 설정 확인 (/set_log_channel)
-        db_channel_id = db.get_setting("public_character_channel_id", "")
+        db_channel_id = db.get_public_character_channel_id(guild_id)
         if db_channel_id:
             try:
                 return int(db_channel_id)
             except ValueError:
                 pass
 
-        # 2. .env 파일 설정 확인
         try:
-            env_channel_id = int(os.getenv('PUBLIC_CHARACTER_CHANNEL_ID', '0'))
+            env_channel_id = int(os.getenv("PUBLIC_CHARACTER_CHANNEL_ID", "0"))
             if env_channel_id:
                 return env_channel_id
         except ValueError:
@@ -87,8 +89,8 @@ class Character(commands.Cog):
         return PUBLIC_CHARACTER_CHANNEL_ID
 
     async def _announce_public_character(self, interaction: discord.Interaction, character):
-        channel_id_val = self._get_public_character_channel_id()
-        log.debug("Attempting to announce character id=%s name=%s to channel id=%s", character['id'], character['name'], channel_id_val)
+        guild_id = getattr(getattr(interaction, "guild", None), "id", None)
+        channel_id_val = await asyncio.to_thread(self._get_public_character_channel_id, guild_id)
         if not channel_id_val:
             log.warning("Public character channel ID is not configured; aborting announce")
             return
@@ -96,114 +98,138 @@ class Character(commands.Cog):
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(channel_id_val)
-                log.debug("Fetched channel %s via API", channel_id_val)
             except discord.DiscordException as exc:
                 log.exception("Failed to fetch channel %s: %s", channel_id_val, exc)
                 return
         if channel is None:
-            log.warning("Channel %s not found after fetch; aborting announce", channel_id_val)
             return
 
         embed = discord.Embed(
             title=f"🌟 새 공개 캐릭터: {character['name']}",
-            description=character['description'] or '소개 없음',
+            description=character["description"] or "소개 없음",
             color=discord.Color.green(),
         )
-        if character['avatar'] and _is_valid_http_url(character['avatar']):
-            embed.set_thumbnail(url=character['avatar'])
-        embed.add_field(name='성격', value=character['personality'] or '없음', inline=True)
-        embed.add_field(name='말투', value=character['speech'] or '없음', inline=True)
-        embed.add_field(name='세계관', value=character['world'] or '없음', inline=False)
+        if character["avatar"] and _is_valid_http_url(character["avatar"]):
+            embed.set_thumbnail(url=character["avatar"])
+        embed.add_field(name="성격", value=character["personality"] or "없음", inline=True)
+        embed.add_field(name="말투", value=character["speech"] or "없음", inline=True)
+        embed.add_field(name="세계관", value=character["world"] or "없음", inline=False)
         embed.set_footer(text=f"작성자: {interaction.user.display_name} ({interaction.user.id})")
-        view = PublicCharacterSelectView(character['id'])
-        embed.add_field(name='선택 방법', value='아래 버튼을 눌러 캐릭터를 선택할 수 있습니다.', inline=False)
+        view = PublicCharacterSelectView(character["id"])
+        embed.add_field(name="선택 방법", value="아래 버튼을 눌러 캐릭터를 선택할 수 있습니다.", inline=False)
 
         posted = False
         try:
-            if isinstance(channel, discord.ForumChannel) or hasattr(channel, 'create_post'):
-                log.debug("Trying forum style posting on channel %s", channel_id_val)
+            if isinstance(channel, discord.ForumChannel) or hasattr(channel, "create_post"):
                 try:
                     thread_with_message = await channel.create_thread(
-                        name=character['name'],
-                        embed=embed,
-                        view=view
+                        name=character["name"], embed=embed, view=view
                     )
-                    thread = getattr(thread_with_message, 'thread', thread_with_message)
-                    if hasattr(thread, 'id'):
-                        db.set_character_thread(character['id'], thread.id)
+                    thread = getattr(thread_with_message, "thread", thread_with_message)
+                    if hasattr(thread, "id"):
+                        await asyncio.to_thread(db.set_character_thread, character["id"], thread.id)
                     posted = True
                 except Exception:
-                    log.exception("Forum create_thread failed, trying create_post...")
                     try:
                         post_result = await channel.create_post(
-                            name=character['name'],
-                            embed=embed,
-                            view=view
+                            name=character["name"], embed=embed, view=view
                         )
-                        thread = getattr(post_result, 'thread', post_result)
-                        if hasattr(thread, 'id'):
-                            db.set_character_thread(character['id'], thread.id)
+                        thread = getattr(post_result, "thread", post_result)
+                        if hasattr(thread, "id"):
+                            await asyncio.to_thread(db.set_character_thread, character["id"], thread.id)
                         posted = True
                     except Exception:
-                        log.exception("create_post also failed, trying fallback send...")
+                        pass
 
-            if not posted and hasattr(channel, 'create_thread'):
-                log.debug("Trying channel.create_thread on %s", type(channel))
+            if not posted and hasattr(channel, "create_thread"):
                 try:
-                    result = await channel.create_thread(
-                        name=character['name']
-                    )
-                    thread = getattr(result, 'thread', result)
-                    if hasattr(thread, 'send'):
+                    result = await channel.create_thread(name=character["name"])
+                    thread = getattr(result, "thread", result)
+                    if hasattr(thread, "send"):
                         await thread.send(embed=embed, view=view)
-                        db.set_character_thread(character['id'], thread.id)
+                        await asyncio.to_thread(db.set_character_thread, character["id"], thread.id)
                         posted = True
-                    elif hasattr(result, 'send'):
+                    elif hasattr(result, "send"):
                         await result.send(embed=embed, view=view)
-                        db.set_character_thread(character['id'], result.id)
+                        await asyncio.to_thread(db.set_character_thread, character["id"], result.id)
                         posted = True
                 except Exception:
-                    log.exception("create_thread fallback failed on channel %s", channel_id_val)
+                    pass
         except Exception:
-            log.exception("Forum posting attempt failed on channel %s", channel_id_val)
             posted = False
 
-        if not posted:
-            if hasattr(channel, 'send'):
-                try:
-                    msg = await channel.send(embed=embed, view=view)
-                    if hasattr(msg, 'create_thread'):
-                        try:
-                            thread = await msg.create_thread(name=character['name'])
-                            db.set_character_thread(character['id'], thread.id)
-                        except Exception:
-                            pass
-                    posted = True
-                except Exception:
-                    log.exception("Failed to post public character to channel %s", channel_id_val)
-            else:
-                log.warning("Channel %s does not support send(); skipping fallback send", channel_id_val)
+        if not posted and hasattr(channel, "send"):
+            try:
+                msg = await channel.send(embed=embed, view=view)
+                if hasattr(msg, "create_thread"):
+                    try:
+                        thread = await msg.create_thread(name=character["name"])
+                        await asyncio.to_thread(db.set_character_thread, character["id"], thread.id)
+                    except Exception:
+                        pass
+                posted = True
+            except Exception:
+                log.exception("Failed to post public character to channel %s", channel_id_val)
 
         if not posted:
             try:
-                await interaction.followup.send("공개 캐릭터 게시에 실패했습니다. 봇에게 해당 채널에 쓰기 권한이 있는지, 채널 ID가 올바른지 확인해 주세요.", ephemeral=True)
+                await interaction.followup.send(
+                    "공개 캐릭터 게시에 실패했습니다. 봇에게 해당 채널에 쓰기 권한이 있는지, 채널 ID가 올바른지 확인해 주세요.",
+                    ephemeral=True,
+                )
             except Exception:
                 pass
-            return
 
     @character.command(name="create", description="새 캐릭터를 만듭니다.")
-    @app_commands.describe(name="캐릭터 이름", description="간단한 소개", personality="성격", speech="말투", world="세계관", avatar="캐릭터 대표 이미지 URL", public="다른 사용자가 선택할 수 있게 공개할까요?")
-    async def create(self, interaction, name: str, description: str, personality: str = "", speech: str = "", world: str = "", avatar: str = "", public: bool = True):
+    @app_commands.describe(
+        name="캐릭터 이름",
+        description="간단한 소개",
+        personality="성격",
+        speech="말투",
+        world="세계관",
+        avatar="캐릭터 대표 이미지 URL",
+        public="다른 사용자가 선택할 수 있게 공개할까요?",
+        dialogue_examples="대화 말투 예시 (선택)",
+        honorific_policy="존댓말/반말 고정 정책 (선택)",
+    )
+    @app_commands.choices(honorific_policy=[
+        app_commands.Choice(name="자동 (유저 톤 맞춤)", value="auto"),
+        app_commands.Choice(name="반말 고정", value="banmal"),
+        app_commands.Choice(name="존댓말 고정", value="jondaetmal"),
+    ])
+    async def create(
+        self,
+        interaction,
+        name: str,
+        description: str,
+        personality: str = "",
+        speech: str = "",
+        world: str = "",
+        avatar: str = "",
+        public: bool = True,
+        dialogue_examples: str = "",
+        honorific_policy: str = "auto",
+    ):
         name = name.strip()
         if not name or len(name) > MAX_CHARACTER_NAME_LENGTH:
-            await interaction.response.send_message(f"이름은 1~{MAX_CHARACTER_NAME_LENGTH}자로 입력해 주세요.", ephemeral=True); return
-        if db.get_character_by_name(interaction.user.id, name):
-            await interaction.response.send_message("같은 이름의 캐릭터가 이미 있습니다.", ephemeral=True); return
+            await interaction.response.send_message(f"이름은 1~{MAX_CHARACTER_NAME_LENGTH}자로 입력해 주세요.", ephemeral=True)
+            return
+        if await asyncio.to_thread(db.get_character_by_name, interaction.user.id, name):
+            await interaction.response.send_message("같은 이름의 캐릭터가 이미 있습니다.", ephemeral=True)
+            return
 
-        # 탈옥 및 도배 유도 문구 검증
-        for field_name, field_val in [("이름", name), ("소개", description), ("성격", personality), ("말투", speech), ("세계관", world)]:
+        for field_name, field_val in [
+            ("이름", name),
+            ("소개", description),
+            ("성격", personality),
+            ("말투", speech),
+            ("세계관", world),
+            ("대화 예시", dialogue_examples),
+        ]:
             if error_msg := check_character_safety(field_val):
-                await interaction.response.send_message(f"🚫 캐릭터 {field_name}에 {error_msg} 건전한 설정을 입력해 주세요.", ephemeral=True)
+                await interaction.response.send_message(
+                    f"🚫 캐릭터 {field_name}에 {error_msg} 건전한 설정을 입력해 주세요.", ephemeral=True
+                )
                 return
 
         name = sanitize_character_field(name)
@@ -211,6 +237,10 @@ class Character(commands.Cog):
         personality = sanitize_character_field(personality)
         speech = sanitize_character_field(speech)
         world = sanitize_character_field(world)
+        dialogue_examples = sanitize_character_field(dialogue_examples)[:1200]
+        if honorific_policy not in ("auto", "banmal", "jondaetmal"):
+            honorific_policy = "auto"
+
         avatar_url = avatar.strip()
         if avatar_url and not _is_valid_http_url(avatar_url):
             await interaction.response.send_message(
@@ -219,7 +249,8 @@ class Character(commands.Cog):
             )
             return
 
-        character_id = db.create_character(
+        character_id = await asyncio.to_thread(
+            db.create_character,
             interaction.user.id,
             name,
             description[:500],
@@ -228,13 +259,15 @@ class Character(commands.Cog):
             world[:500],
             avatar_url,
             1 if public else 0,
+            dialogue_examples,
+            honorific_policy,
         )
         visibility = "공개" if public else "비공개"
 
         embed = discord.Embed(
             title=f"✨ 새 캐릭터 **{name}** 생성 완료! ({visibility})",
             description=f"**소개**: {description[:300] or '소개 없음'}\n**성격**: {personality[:200] or '미설정'}",
-            color=discord.Color.green()
+            color=discord.Color.green(),
         )
         if avatar_url:
             embed.set_thumbnail(url=avatar_url)
@@ -242,29 +275,26 @@ class Character(commands.Cog):
         await interaction.response.send_message(embed=embed)
 
         if public:
-            channel_id_val = self._get_public_character_channel_id()
-            if not channel_id_val:
-                log.warning("Public character channel is not configured; skipping public announce for character %s (owner=%s)", name, interaction.user.id)
-            else:
-                character = db.get_character(character_id)
-                log.info("Announcing new public character %s (id=%s) to channel %s", name, character_id, channel_id_val)
+            guild_id = getattr(getattr(interaction, "guild", None), "id", None)
+            channel_id_val = await asyncio.to_thread(self._get_public_character_channel_id, guild_id)
+            if channel_id_val:
+                character = await asyncio.to_thread(db.get_character, character_id)
                 try:
                     await self._announce_public_character(interaction, character)
-                    log.info("Announced character %s to channel %s", name, channel_id_val)
                 except Exception:
-                    log.exception("Failed to announce public character %s to channel %s", name, channel_id_val)
- 
+                    log.exception("Failed to announce public character %s", name)
+
     async def _handle_public_character_selection(self, interaction: discord.Interaction, character_id: int):
-       character = db.get_character(character_id)
-       if not character:
+        character = await asyncio.to_thread(db.get_character, character_id)
+        if not character:
             await interaction.response.send_message("해당 캐릭터를 찾을 수 없습니다.", ephemeral=True)
             return
 
-       db.set_selected_character(interaction.user.id, character_id)
-       await interaction.response.send_message(
+        await asyncio.to_thread(db.set_selected_character, interaction.user.id, character_id)
+        await interaction.response.send_message(
             f"✅ **{character['name']}** 캐릭터를 선택했습니다. 이제 일반 채팅으로 대화하세요.",
             ephemeral=True,
-       )
+        )
 
     async def _apply_character_updates(
         self,
@@ -278,6 +308,8 @@ class Character(commands.Cog):
         world: str | None = None,
         avatar: str | None = None,
         public: bool | None = None,
+        dialogue_examples: str | None = None,
+        honorific_policy: str | None = None,
     ):
         updates: dict[str, object] = {}
         fields_to_check: list[tuple[str, str]] = []
@@ -290,7 +322,7 @@ class Character(commands.Cog):
                 )
                 return
             if cleaned_name.casefold() != (character["name"] or "").casefold():
-                if db.get_character_by_name(interaction.user.id, cleaned_name):
+                if await asyncio.to_thread(db.get_character_by_name, interaction.user.id, cleaned_name):
                     await interaction.response.send_message("같은 이름의 캐릭터가 이미 있습니다.", ephemeral=True)
                     return
             fields_to_check.append(("이름", cleaned_name))
@@ -301,6 +333,7 @@ class Character(commands.Cog):
             ("성격", "personality", personality),
             ("말투", "speech", speech),
             ("세계관", "world", world),
+            ("대화 예시", "dialogue_examples", dialogue_examples),
         ):
             if raw_val is not None:
                 fields_to_check.append((label, raw_val))
@@ -318,6 +351,10 @@ class Character(commands.Cog):
         for key in ("description", "personality", "speech", "world"):
             if key in updates:
                 updates[key] = sanitize_character_field(str(updates[key]))[:500]
+        if "dialogue_examples" in updates:
+            updates["dialogue_examples"] = sanitize_character_field(str(updates["dialogue_examples"]))[:1200]
+        if honorific_policy is not None and honorific_policy in ("auto", "banmal", "jondaetmal"):
+            updates["honorific_policy"] = honorific_policy
 
         if avatar is not None:
             avatar_url = avatar.strip()
@@ -339,11 +376,11 @@ class Character(commands.Cog):
             await interaction.response.send_message("변경할 내용이 없습니다.", ephemeral=True)
             return
 
-        if not db.update_character(interaction.user.id, character["id"], **updates):
+        if not await asyncio.to_thread(db.update_character, interaction.user.id, character["id"], **updates):
             await interaction.response.send_message("캐릭터 정보를 수정하지 못했습니다.", ephemeral=True)
             return
 
-        updated = db.get_character(character["id"])
+        updated = await asyncio.to_thread(db.get_character, character["id"])
         embed = discord.Embed(
             title=f"✏️ **{updated['name']}** 프로필 수정 완료",
             description=f"**소개**: {updated['description'] or '소개 없음'}",
@@ -367,7 +404,14 @@ class Character(commands.Cog):
         world="새 세계관 (선택)",
         avatar="새 아바타 URL (비우려면 '없음', 선택)",
         public="공개 여부 변경 (선택)",
+        dialogue_examples="새 대화 예시 (선택)",
+        honorific_policy="존댓말/반말 고정 정책 (선택)",
     )
+    @app_commands.choices(honorific_policy=[
+        app_commands.Choice(name="자동 (유저 톤 맞춤)", value="auto"),
+        app_commands.Choice(name="반말 고정", value="banmal"),
+        app_commands.Choice(name="존댓말 고정", value="jondaetmal"),
+    ])
     async def edit(
         self,
         interaction: discord.Interaction,
@@ -379,13 +423,18 @@ class Character(commands.Cog):
         world: str | None = None,
         avatar: str | None = None,
         public: bool | None = None,
+        dialogue_examples: str | None = None,
+        honorific_policy: str | None = None,
     ):
-        character = db.get_character_by_name(interaction.user.id, target_name.strip())
+        character = await asyncio.to_thread(db.get_character_by_name, interaction.user.id, target_name.strip())
         if not character:
             await interaction.response.send_message("내가 만든 해당 이름의 캐릭터를 찾을 수 없습니다.", ephemeral=True)
             return
 
-        if all(v is None for v in (new_name, description, personality, speech, world, avatar, public)):
+        if all(
+            v is None
+            for v in (new_name, description, personality, speech, world, avatar, public, dialogue_examples, honorific_policy)
+        ):
             async def _on_modal_submit(modal_interaction, m_name, m_desc, m_personality, m_speech, m_world):
                 await self._apply_character_updates(
                     modal_interaction,
@@ -415,13 +464,16 @@ class Character(commands.Cog):
             world=world,
             avatar=avatar,
             public=public,
+            dialogue_examples=dialogue_examples,
+            honorific_policy=honorific_policy,
         )
 
     @character.command(name="list", description="내 캐릭터 목록을 봅니다.")
     async def list_characters(self, interaction):
-        characters = db.get_user_characters(interaction.user.id)
+        characters = await asyncio.to_thread(db.get_user_characters, interaction.user.id)
         if not characters:
-            await interaction.response.send_message("아직 만든 캐릭터가 없습니다. `/character create`로 먼저 만들어 주세요.", ephemeral=True); return
+            await interaction.response.send_message("아직 만든 캐릭터가 없습니다. `/character create`로 먼저 만들어 주세요.", ephemeral=True)
+            return
         total_count = len(characters)
 
         def _build_embed(page_items, page, total_pages):
@@ -445,13 +497,13 @@ class Character(commands.Cog):
     @app_commands.describe(query="검색어를 입력하면 이름, 소개, 설정에서 일치하는 공개 캐릭터를 찾아줍니다.")
     async def public_characters(self, interaction, query: str = ""):
         if query:
-            characters = db.search_public_characters(query)
+            characters = await asyncio.to_thread(db.search_public_characters, query)
             if not characters:
                 await interaction.response.send_message(f"'{query}'에 해당하는 공개 캐릭터가 없습니다.", ephemeral=True)
                 return
             title = f"🔍 공개 캐릭터 검색 결과: {query}"
         else:
-            characters = db.get_public_characters()
+            characters = await asyncio.to_thread(db.get_public_characters)
             if not characters:
                 await interaction.response.send_message("아직 공개된 캐릭터가 없습니다.", ephemeral=True)
                 return
@@ -461,7 +513,7 @@ class Character(commands.Cog):
             suffix = f" ({page + 1}/{total_pages}페이지)" if total_pages > 1 else ""
             embed = discord.Embed(title=f"{title}{suffix}", color=discord.Color.green())
             for c in page_items:
-                owner_display = f"<@{c['owner_id']}>"
+                owner_display = "공식" if c["owner_id"] == 0 else f"<@{c['owner_id']}>"
                 embed.add_field(
                     name=f"{c['name']} — {owner_display}",
                     value=f"{c['description'] or '소개 없음'}\n선택: `/character select {c['name']} {c['owner_id']}`",
@@ -481,21 +533,24 @@ class Character(commands.Cog):
 
     @character.command(name="current", description="현재 선택된 캐릭터 정보를 봅니다.")
     async def current(self, interaction):
-        character = db.get_selected_character(interaction.user.id)
+        character = await asyncio.to_thread(
+            lambda uid: db.get_selected_character(uid) or db.get_official_fleta_character(),
+            interaction.user.id,
+        )
         if not character:
             await interaction.response.send_message("선택된 캐릭터가 없습니다. `/character select`로 먼저 선택해 주세요.", ephemeral=True)
             return
-        value = AffectionService.get(interaction.user.id, character["id"])
-        mood_state = MoodService.get(interaction.user.id, character["id"])
+        value = await asyncio.to_thread(AffectionService.get, interaction.user.id, character["id"])
+        mood_state = await asyncio.to_thread(MoodService.get, interaction.user.id, character["id"])
         embed = discord.Embed(title="🧠 현재 선택된 캐릭터", color=discord.Color.blurple())
-        if character['avatar'] and _is_valid_http_url(character['avatar']):
-            embed.set_thumbnail(url=character['avatar'])
-        embed.add_field(name="이름", value=character['name'], inline=False)
-        embed.add_field(name="소개", value=character['description'] or '소개 없음', inline=False)
-        embed.add_field(name="성격", value=character['personality'] or '없음', inline=True)
-        embed.add_field(name="말투", value=character['speech'] or '없음', inline=True)
+        if character["avatar"] and _is_valid_http_url(character["avatar"]):
+            embed.set_thumbnail(url=character["avatar"])
+        embed.add_field(name="이름", value=character["name"], inline=False)
+        embed.add_field(name="소개", value=character["description"] or "소개 없음", inline=False)
+        embed.add_field(name="성격", value=character["personality"] or "없음", inline=True)
+        embed.add_field(name="말투", value=character["speech"] or "없음", inline=True)
         embed.add_field(name="🎭 현재 기분", value=f"{mood_state['label']} ({mood_state['intensity']}/100)", inline=True)
-        embed.add_field(name="세계관", value=character['world'] or '없음', inline=False)
+        embed.add_field(name="세계관", value=character["world"] or "없음", inline=False)
         embed.add_field(
             name="💕 호감도",
             value=f"**{value}/100** {affection_bar(value)}\n{AffectionService.get_level(value)}",
@@ -509,7 +564,8 @@ class Character(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         query = (current or "").strip().casefold()
         choices: list[app_commands.Choice[str]] = []
-        for row in db.get_user_characters(interaction.user.id):
+        rows = await asyncio.to_thread(db.get_user_characters, interaction.user.id)
+        for row in rows:
             name = row["name"]
             if query and query not in name.casefold():
                 continue
@@ -524,13 +580,15 @@ class Character(commands.Cog):
         query = (current or "").strip().casefold()
         choices: list[app_commands.Choice[str]] = []
         seen_names: set[str] = set()
-        for row in list(db.get_user_characters(interaction.user.id)) + list(db.get_public_characters(limit=50)):
+        own_rows = await asyncio.to_thread(db.get_user_characters, interaction.user.id)
+        pub_rows = await asyncio.to_thread(db.get_public_characters, 50)
+        for row in list(own_rows) + list(pub_rows):
             name = row["name"]
             key = name.casefold()
             if key in seen_names or (query and query not in key):
                 continue
             seen_names.add(key)
-            tag = "내 캐릭터" if row["owner_id"] == interaction.user.id else "공개"
+            tag = "내 캐릭터" if row["owner_id"] == interaction.user.id else ("공식" if row["owner_id"] == 0 else "공개")
             choices.append(app_commands.Choice(name=f"{name[:85]} ({tag})"[:100], value=name[:100]))
             if len(choices) >= 25:
                 break
@@ -556,24 +614,24 @@ class Character(commands.Cog):
 
         character = None
         if owner_id_int is not None:
-            character = db.get_character_by_name(owner_id_int, name)
+            character = await asyncio.to_thread(db.get_character_by_name, owner_id_int, name)
         else:
-            own_character = db.get_character_by_name(interaction.user.id, name)
+            own_character = await asyncio.to_thread(db.get_character_by_name, interaction.user.id, name)
             if own_character:
                 character = own_character
             else:
-                public_characters = db.get_public_character_by_name(name)
+                public_characters = await asyncio.to_thread(db.get_public_character_by_name, name)
                 if len(public_characters) == 1:
                     character = public_characters[0]
                 elif len(public_characters) > 1:
                     await interaction.response.send_message("같은 이름의 공개 캐릭터가 여러 개 있습니다. owner_id를 함께 입력해 주세요.", ephemeral=True)
                     return
 
-        if not character or (character['is_public'] == 0 and character['owner_id'] != interaction.user.id):
+        if not character or (character["is_public"] == 0 and character["owner_id"] != interaction.user.id):
             await interaction.response.send_message("캐릭터를 찾을 수 없습니다. 공개 캐릭터는 `/character public`에서 확인하세요.", ephemeral=True)
             return
 
-        db.set_selected_character(interaction.user.id, character['id'])
+        await asyncio.to_thread(db.set_selected_character, interaction.user.id, character["id"])
         await interaction.response.send_message(f"✅ 현재 캐릭터를 **{character['name']}**(으)로 선택했습니다.")
 
     @select.autocomplete("name")
@@ -584,7 +642,7 @@ class Character(commands.Cog):
     async def delete(self, interaction, name: str):
         await interaction.response.defer(ephemeral=True)
 
-        character = db.get_character_by_name(interaction.user.id, name)
+        character = await asyncio.to_thread(db.get_character_by_name, interaction.user.id, name)
         if not character:
             await interaction.followup.send("캐릭터를 찾을 수 없습니다.", ephemeral=True)
             return
@@ -597,13 +655,12 @@ class Character(commands.Cog):
                     thread_channel = await self.bot.fetch_channel(int(thread_id))
                 if thread_channel is not None:
                     await thread_channel.delete(reason=f"Public character '{name}' deleted by owner")
-                    log.info("Deleted thread %s for character %s", thread_id, name)
             except discord.NotFound:
-                log.warning("Thread %s for character %s was already deleted or not found", thread_id, name)
+                pass
             except discord.DiscordException:
                 log.exception("Failed to delete thread %s for character %s", thread_id, name)
 
-        if not db.delete_character(interaction.user.id, name):
+        if not await asyncio.to_thread(db.delete_character, interaction.user.id, name):
             await interaction.followup.send("캐릭터를 삭제하는 중 오류가 발생했습니다.", ephemeral=True)
             return
 
@@ -614,4 +671,5 @@ class Character(commands.Cog):
         return await self._owned_character_autocomplete(interaction, current)
 
 
-async def setup(bot): await bot.add_cog(Character(bot))
+async def setup(bot):
+    await bot.add_cog(Character(bot))

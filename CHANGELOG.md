@@ -2,6 +2,24 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [Fleta Intelligence Architecture & 512MB RAM Upgrade] - 2026-12-26
+### Removed / Cleaned Up
+- 미사용 `services/document_classifier.py` 및 `Fleta bot/services/document_classifier.py` 제거.
+- 루트 `test_ai_providers.py`를 `scripts/test_ai_providers.py`로 이동(중복 `Fleta bot/test_ai_providers.py` 제거).
+- `services/prompt_builder.py` 내 데드 변수 `MAX_HISTORY_MESSAGES` 및 `max(PROMPT_HISTORY_LIMIT, 50)` 하한 강제 제거, `services/ai_service.py` 수식 평가기 `utils/math_eval.py`로 분리.
+
+### Fixed (512MB RAM · 안정성 · 격리 · 이벤트 루프)
+- `bot.py`: `Intents.default()` 기반으로 `presences`/`members` 인텐트 제거, `max_messages=200`·`MemberCacheFlags.none()` 적용, 종료 시 모든 HTTP 풀/SQLite 연결 정리 및 `AUTO_DB_BACKUP` 백업 수행.
+- `services/web_search.py`·`youtube_service.py`·`gif_service.py`: 웹페이지 스트리밍 읽기 250KB 상한(`_MAX_WEBPAGE_BYTES`), 유튜브 캐시 자막 상한(`MAX_CACHED_TRANSCRIPT_CHARS`), `KLIPY_API_KEY` 미설정 시 불필요 API 호출 생략 및 공용 `httpx.Client` 풀 정리 추가.
+- `cogs/events.py`·`cogs/alarms.py`·`cogs/character.py`·`cogs/utility.py`: DM 채팅 로그 서버 유출 차단 및 길드별 로그 채널 격리, 장기 오프라인 후 반복 알람 연속 catch-up 폭주 수정, `on_ready` 영구 View 중복 등록 방지, `asyncio.to_thread` 오프로딩 및 2차 키(`*2`) 단독 설정 인식 보완.
+- `.github/workflows/python-checks.yml`·`.gitignore`: `Fleta bot/` 전체 미러 파일 바이트 단위 `cmp` 검증 확장 및 백업/내보내기 경로 무시 규칙 추가.
+
+### Added (Fleta Intelligence)
+- **기억 시스템 v2 (`database/database.py`, `services/memory.py`)**: SQLite FTS5(`memories_fts`) + 한국어 바이그램 + 중요도·접근 빈도·최신성 기반 하이브리드 기억 검색, `fact_key` 모순 기억 자동 대체(`superseded_by`), 비파괴 아카이브(`is_summarized = 1`), 공식 플레타 캐릭터 시딩 및 백그라운드 LLM 사실 추출.
+- **성격·맥락 시스템 (`services/persona.py`, `services/channel_context.py`, `services/prompt_builder.py`)**: 플레타 핵심 헌법, 존댓말/반말 정책(`honorific_policy`), Few-shot 대화 예시(`dialogue_examples`), 채널 단기 흐름 링 버퍼(120채널 상한).
+- **도구·에이전트·자기검증 (`services/tools.py`, `services/agent_core.py`, `services/grounding.py`, `services/ai_service.py`)**: Fast/Agent/Deep 듀얼 패스, 최대 3스텝 ReAct 루프(웹검색/상세조회/유튜브/계산/메모/알람 예약), 역할 기반 무료 티어 모델 라우팅 및 시맨틱 자기검증.
+- **학습·평가·자율 작업 (`services/learning.py`, `services/eval_suite.py`, `ui/feedback_view.py`, `cogs/admin.py`, `cogs/alarms.py`, `scripts/`)**: 👍/👎/🔄 피드백 UI, 선호 자동 학습, SQLite 트레이스 로깅 및 PII 스크러빙 JSONL 내보내기(`scripts/export_training_data.py`), 오프라인 평가(`/eval`, `scripts/run_eval.py`), `/memory search`, `/learning`, `/task add|list|cancel` 자율 루프.
+
 ## [Hardening & UX Polish] - 2026-12-25
 
 ### Fixed

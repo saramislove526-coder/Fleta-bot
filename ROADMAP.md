@@ -58,8 +58,16 @@
 - [x] `generate_response()`의 `build_prompt` 및 기분 갱신 호출을 `asyncio.to_thread`로 오프로드해 다중 유저 동시 응답 시 이벤트 루프 블로킹 방지
 - [x] `.env.example` 환경 변수 템플릿 추가
 
-### Stage 5 — 24/7 프로덕션 운영 준비 및 배포 안정화 ✅ (기초 완료 / 배포 연동 선택)
+### Stage 5 — 24/7 프로덕션 운영 준비 및 배포 안정화 ✅ (완료)
 - [x] `bot.py` 및 `Fleta bot/bot.py` 종료·재시작 시 HTTP 커넥션 풀·SQLite 연결 정리(`finally`) 및 `cogs.utility` 누락 보완
-- [x] Stage 2~4 통합 단위 테스트(`tests/test_stage2_to_4.py`) 추가 및 전체 72개 테스트·CI `cmp` 검사 통과
+- [x] `.github/workflows/python-checks.yml`에서 `Fleta bot/` 전체 미러 파일 바이트 단위(`cmp`) 일치 검증 자동화
 - [ ] (선택) 상시 호스팅 배포 시 `Fleta bot/` 미러 디렉터리 제거 여부 및 `Dockerfile`/클라우드 패널 시작 명령 최종 확인
 - [ ] (선택) `config.py` 내 `KLIPY_API_KEY` 기본 폴백 키를 환경 변수 전용으로 전환 검토 (사용자 확인 후 진행)
+
+### Stage 6 — Fleta Intelligence 아키텍처 & 512MB RAM 최적화 ✅ (완료)
+- [x] 512MB RAM 경량화(`Intents`·캐시 상한, 웹 스트리밍 250KB 제한, SQLite 2MB 페이지 캐시 및 FTS5 하이브리드 기억)
+- [x] `fact_key` 모순 기억 대체(`superseded_by`), 비파괴 대화 아카이브, 길드별 로그·캐릭터 채널 격리, 반복 알람 보정
+- [x] `services/persona.py` 플레타 코어 헌법·존댓말 정책·예시 대화 및 `services/channel_context.py` 링 버퍼 도입
+- [x] `services/tools.py`·`services/agent_core.py` ReAct 에이전트 루프, 역할 기반 무료 모델 라우팅, 시맨틱 자기검증
+- [x] 👍/👎/🔄 피드백 UI(`ui/feedback_view.py`), 선호 학습(`services/learning.py`), 오프라인 Eval(`services/eval_suite.py`), `/task` 자율 작업 루프 및 단위/통합/오프라인 Eval 검증 완료
+

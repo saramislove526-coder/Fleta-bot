@@ -3,7 +3,7 @@ import os
 import sys
 import logging
 
-BASE = os.path.dirname(os.path.abspath(__file__))
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE)
 
 from dotenv import load_dotenv

@@ -1,0 +1,400 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
+
+import bot as bot_module
+from cogs.admin import Admin
+from cogs.alarms import Alarms
+from cogs.character import Character
+from cogs.events import Events
+from database import database as db_mod
+from services import (
+    agent_core,
+    ai_service,
+    channel_context,
+    eval_suite,
+    gif_service,
+    grounding,
+    learning,
+    memory as memory_svc,
+    persona,
+    prompt_builder,
+    tools,
+    web_search,
+    youtube_service,
+)
+from ui.feedback_view import FeedbackView
+
+
+class Step1HardeningAndRAMTests(unittest.TestCase):
+    def test_bot_intents_and_cache_optimized_for_512mb(self):
+        self.assertFalse(bot_module.intents.presences)
+        self.assertFalse(bot_module.intents.members)
+        self.assertTrue(bot_module.intents.message_content)
+        self.assertEqual(bot_module.bot._connection.max_messages, 200)
+
+    def test_gif_service_skips_api_when_key_empty(self):
+        mock_client = MagicMock()
+        scrape_resp = MagicMock(status_code=200, text='https://static.klipy.com/ii/abc/cat.gif')
+        mock_client.get.return_value = scrape_resp
+        with patch.object(gif_service, "KLIPY_API_KEY", ""), \
+             patch.object(gif_service, "_get_http_client", return_value=mock_client):
+            url = gif_service.search_gif("고양이")
+        self.assertEqual(url, "https://static.klipy.com/ii/abc/cat.gif")
+        self.assertEqual(mock_client.get.call_count, 1)
+        self.assertIn("klipy.com/search/", mock_client.get.call_args.args[0])
+
+    def test_secondary_api_key_alone_enables_provider(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY2": "backup_k"}, clear=True):
+            self.assertTrue(ai_service._is_provider_configured("groq"))
+            self.assertEqual(ai_service._provider_keys("groq"), ["backup_k"])
+
+    def test_youtube_caches_capped_transcript(self):
+        long_txt = "가" * 30000
+        info = youtube_service.YouTubeVideoInfo(
+            video_id="abcdefghijk",
+            url="https://www.youtube.com/watch?v=abcdefghijk",
+            title="긴 영상",
+            author="채널",
+            duration_seconds=3600,
+            description="설명",
+            transcript=youtube_service._sample_transcript(long_txt, 16000),
+            transcript_language="ko",
+            thumbnail_url="https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
+        )
+        self.assertLessEqual(len(info.transcript), 16100)
+
+    def test_webpage_stream_stops_at_max_bytes(self):
+        consumed_chunks = 0
+
+        class _MockStreamResp:
+            status_code = 200
+            is_success = True
+            headers = {"content-type": "text/html; charset=utf-8"}
+            encoding = "utf-8"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def iter_bytes(self, chunk_size=16384):
+                nonlocal consumed_chunks
+                chunk = b"<p>" + (b"A" * 16377) + b"</p>"
+                for _ in range(30):
+                    consumed_chunks += 1
+                    yield chunk
+
+        mock_client = MagicMock()
+        mock_client.stream.return_value = _MockStreamResp()
+        url = "https://example.com/huge-article"
+        with web_search._CACHE_LOCK:
+            web_search._PAGE_CACHE.clear()
+        try:
+            with patch.object(web_search.httpx, "get", web_search._ORIGINAL_HTTPX_GET), \
+                 patch.object(web_search, "_is_safe_public_host", return_value=True), \
+                 patch.object(web_search, "_get_http_client", return_value=mock_client):
+                res = web_search._fetch_single_webpage(url)
+        finally:
+            with web_search._CACHE_LOCK:
+                web_search._PAGE_CACHE.clear()
+
+        self.assertIsNotNone(res)
+        self.assertLessEqual(len(res["content"]), 2000)
+        self.assertGreater(consumed_chunks, 0)
+        self.assertLess(consumed_chunks, 20)
+
+    def test_database_close_all_connections_cleans_worker_thread_conns(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with patch.object(db_mod, "DATABASE_PATH", Path(tmp) / "threads.db"):
+                database = db_mod.Database()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(lambda: database.conn.execute("SELECT 1").fetchone()).result()
+                tracked_conns = list(database._connections)
+                self.assertEqual(len(tracked_conns), 2)
+                database.close_all_connections()
+                self.assertEqual(len(database._connections), 0)
+                for conn in tracked_conns:
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        conn.execute("SELECT 1")
+
+
+
+class Step2ArchiveAndIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_log_never_leaks_dm_and_isolates_guilds(self):
+        cog = Events(SimpleNamespace(user=SimpleNamespace(id=999)))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with patch.object(db_mod, "DATABASE_PATH", Path(tmp) / "iso.db"):
+                database = db_mod.Database()
+                database.set_chat_log_channel_id(100, "5555")
+
+                dm_msg = SimpleNamespace(
+                    guild=None,
+                    author=SimpleNamespace(id=1, __str__=lambda s: "user1"),
+                    channel=SimpleNamespace(id=777),
+                )
+                guild2_msg = SimpleNamespace(
+                    guild=SimpleNamespace(id=200),
+                    author=SimpleNamespace(id=1, __str__=lambda s: "user1"),
+                    channel=SimpleNamespace(id=888),
+                )
+                cog.bot.get_channel = MagicMock()
+                with patch("cogs.events.db", database):
+                    await cog._send_chat_log(dm_msg, "비밀 디엠", "응답")
+                    await cog._send_chat_log(guild2_msg, "서버2 대화", "응답")
+                cog.bot.get_channel.assert_not_called()
+                database.close_all_connections()
+
+    async def test_repeating_alarm_skips_past_offline_cycles(self):
+        mock_channel = MagicMock(spec=discord.abc.Messageable)
+        mock_channel.send = AsyncMock()
+        bot = SimpleNamespace(get_channel=MagicMock(return_value=mock_channel))
+        cog = Alarms(bot)
+        three_days_ago = time.time() - (86400 * 3 + 10)
+        due = [{"id": 9, "user_id": 1, "channel_id": 222, "fire_at": three_days_ago, "note": "약 먹기", "repeat_seconds": 86400}]
+        with patch("cogs.alarms.db") as mock_db:
+            mock_db.get_due_alarms.return_value = due
+            await cog._fire_due_alarms()
+        mock_db.reschedule_alarm.assert_called_once()
+        new_fire = mock_db.reschedule_alarm.call_args.args[1]
+        self.assertGreater(new_fire, time.time())
+
+
+class Step3MemoryAndPersonaTests(unittest.TestCase):
+    def test_hybrid_memory_retrieval_contradiction_and_eviction(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with patch.object(db_mod, "DATABASE_PATH", Path(tmp) / "mem_fts.db"), \
+                 patch.object(db_mod, "MAX_MEMORY_ITEMS", 35):
+                database = db_mod.Database()
+                with patch.object(memory_svc, "db", database), \
+                     patch.object(memory_svc, "MAX_MEMORY_ITEMS", 35):
+                    cid = database.create_character(1, "플레타")
+                    memory_svc.remember_message(1, cid, "나는 서울 살아")
+                    memory_svc.remember_message(1, cid, "나는 오늘 너무 피곤해")  # 일회성 잡담 필터
+                    memory_svc.remember_message(1, cid, "나 부산으로 이사했어")  # 거주지 대체
+                    memory_svc.save_memory(1, cid, "내 고양이는 치즈태비 나비야", category="explicit")
+                    for i in range(40):
+                        memory_svc.save_memory(1, cid, f"일반 메모 항목 {i}", category="general", importance=1)
+
+                    active = memory_svc.get_memories(1, cid)
+                    self.assertTrue(any("고양이" in m for m in active))
+                    self.assertTrue(any("부산" in m for m in active))
+                    self.assertFalse(any("서울" in m for m in active))
+                    self.assertFalse(any("피곤해" in m for m in active))
+
+                    retrieved = memory_svc.retrieve_relevant_memories(1, cid, "부산 고양이", limit=5)
+                    texts = [r["memory"] for r in retrieved]
+                    self.assertTrue(any("고양이" in t for t in texts))
+                    self.assertTrue(any("부산" in t for t in texts))
+                database.close_all_connections()
+
+    def test_honorific_policy_and_dialogue_examples_in_prompt(self):
+        character = {
+            "id": 1,
+            "name": "루나",
+            "description": "차분한 마법사",
+            "personality": "지적임",
+            "speech": "무조건 반말로 대답한다",
+            "world": "판타지",
+            "dialogue_examples": "유저: 안녕하세요\n루나: 응, 왔어?",
+            "honorific_policy": "auto",
+        }
+        with patch.object(prompt_builder.db, "get_conversation", return_value=[]), \
+             patch.object(prompt_builder.db, "get_summary", return_value=""), \
+             patch.object(prompt_builder.db, "get_user_preferences", return_value=[]), \
+             patch.object(prompt_builder, "get_memories", return_value=[]), \
+             patch.object(prompt_builder.AffectionService, "get", return_value=75), \
+             patch.object(prompt_builder.MoodService, "get", return_value={"mood": "평온", "intensity": 50, "label": "🌿 평온", "guidance": "차분"}):
+            msgs = prompt_builder.build_prompt(1, character, "안녕하세요")
+        sys_txt = msgs[0]["content"]
+        self.assertIn("Always use natural Korean 반말", sys_txt)
+        self.assertIn("[Voice & Rhythm Examples]", sys_txt)
+        self.assertIn("응, 왔어?", sys_txt)
+
+
+class Step4AgentToolsAndSemanticGroundingTests(unittest.TestCase):
+    def test_react_agent_loop_executes_tools_and_synthesizes(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with patch.object(db_mod, "DATABASE_PATH", Path(tmp) / "agent.db"):
+                database = db_mod.Database()
+                cid = database.create_character(1, "플레타")
+                database.add_memory(1, cid, "좋아하는 숫자는 7이야", category="explicit")
+
+                responses = iter([
+                    {
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "calculate", "arguments": '{"expression": "125 * 8"}'},
+                        }],
+                        "provider": "groq",
+                        "model": "test-model",
+                    },
+                    {
+                        "content": "계산 결과는 1000이야!",
+                        "tool_calls": [],
+                        "provider": "groq",
+                        "model": "test-model",
+                    },
+                ])
+
+                with patch.object(tools, "db", database):
+                    ctx = tools.ToolExecutionContext(user_id=1, character_id=cid, channel_id=10)
+                    res = agent_core.run_agent_loop(
+                        [{"role": "system", "content": "sys"}, {"role": "user", "content": "125 * 8 계산해줘"}],
+                        ctx,
+                        lambda *a, **k: next(responses),
+                    )
+                self.assertEqual(res["content"], "계산 결과는 1000이야!")
+                self.assertEqual(res["tools_used"], ["calculate"])
+                database.close_all_connections()
+
+    def test_semantic_audit_catches_entity_mismatch(self):
+        llm_critic = lambda *a: '{"supported": false, "issues": ["A 제품 가격을 B 제품 가격과 혼동함"]}'
+        issues = grounding.semantic_audit_claims(
+            "A는 500달러, B는 900달러야",
+            "A는 900달러, B는 500달러다",
+            "가격 비교",
+            llm_critic,
+        )
+        self.assertEqual(issues, ["A 제품 가격을 B 제품 가격과 혼동함"])
+
+    def test_channel_context_ring_buffer(self):
+        channel_context.record_channel_message(9001, 1, "민수", "오늘 점심 뭐 먹지?")
+        channel_context.record_channel_message(9001, 2, "지영", "라멘 어때?")
+        ctx = channel_context.get_recent_channel_context(9001, exclude_author_id=2, exclude_text="라멘 어때?")
+        self.assertIn("민수: 오늘 점심 뭐 먹지?", ctx)
+        self.assertNotIn("지영: 라멘 어때?", ctx)
+
+
+class Step5LearningEvalAndTasksTests(unittest.IsolatedAsyncioTestCase):
+    async def test_learning_preferences_feedback_view_and_export(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            db_path = Path(tmp) / "learn.db"
+            with patch.object(db_mod, "DATABASE_PATH", db_path):
+                database = db_mod.Database()
+                cid = database.create_character(1, "플레타")
+                with patch.object(learning, "db", database):
+                    tid = learning.log_interaction_trace(
+                        1, cid, provider="groq", model="m1", path_mode="fast",
+                        user_message="내 이메일 test@example.com 이야", assistant_response="알겠어 <@12345>",
+                    )
+                    learned = learning.detect_and_learn_from_message(1, cid, "너무 길어 앞으로 짧게 말해줘 틀렸어")
+                    self.assertTrue(any(k == "answer_length" for k, _ in learned))
+                    prefs = database.get_user_preferences(1, cid)
+                    self.assertEqual(prefs[0]["pref_key"], "answer_length")
+
+                    view = FeedbackView(owner_id=1, character_id=cid, trace_id=tid)
+                    ix = SimpleNamespace(
+                        user=SimpleNamespace(id=1),
+                        response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
+                        followup=SimpleNamespace(send=AsyncMock()),
+                    )
+                    await view.btn_like.callback(ix)
+                    stats = database.get_feedback_stats(1)
+                    self.assertEqual(stats["positive"], 1)
+                    self.assertEqual(stats["negative"], 1)
+
+                from scripts.export_training_data import export_jsonl
+                sft_n, dpo_n = export_jsonl(db_path, Path(tmp) / "exports")
+                self.assertEqual(sft_n, 1)
+                self.assertEqual(dpo_n, 1)
+                sft_text = (Path(tmp) / "exports" / "fleta_sft.jsonl").read_text(encoding="utf-8")
+                self.assertIn("<EMAIL>", sft_text)
+                self.assertIn("<USER>", sft_text)
+                database.close_all_connections()
+
+    def test_offline_eval_suite_passes(self):
+        report = eval_suite.run_offline_eval()
+        self.assertEqual(report["failed"], 0, report)
+
+    async def test_autonomous_task_executes_once_and_reschedules(self):
+        mock_channel = MagicMock(spec=discord.abc.Messageable)
+        mock_channel.send = AsyncMock()
+        cog = Alarms(SimpleNamespace(get_channel=MagicMock(return_value=mock_channel)))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with patch.object(db_mod, "DATABASE_PATH", Path(tmp) / "tasks.db"):
+                database = db_mod.Database()
+                tid = database.add_agent_task(
+                    1, 222, "뉴스 브리핑", "오늘 주요 AI 소식 요약", time.time() - 5, repeat_seconds=86400
+                )
+                with patch("cogs.alarms.db", database), \
+                     patch("services.ai_service.generate_response", new_callable=AsyncMock, return_value=("오늘의 AI 요약입니다.", {})):
+                    await cog._run_due_agent_tasks()
+                mock_channel.send.assert_awaited_once()
+                rows = database.get_user_agent_tasks(1)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["id"], tid)
+                self.assertEqual(rows[0]["run_count"], 1)
+                self.assertGreater(rows[0]["next_run_at"], time.time())
+                database.close_all_connections()
+
+    async def test_character_on_ready_registers_views_only_once(self):
+        bot = SimpleNamespace(add_view=MagicMock())
+        cog = Character(bot)
+        with patch("cogs.character.db.get_public_characters_with_threads", return_value=[{"id": 10}, {"id": 20}]):
+            await cog.on_ready()
+            await cog.on_ready()
+        self.assertTrue(cog._views_registered)
+        self.assertEqual(bot.add_view.call_count, 2)
+
+    async def test_events_on_message_attaches_feedback_view_and_schedules_maintenance(self):
+        cog = Events(SimpleNamespace(user=SimpleNamespace(id=999)))
+        typing_ctx = MagicMock()
+        typing_ctx.__aenter__ = AsyncMock(return_value=None)
+        typing_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        message = SimpleNamespace(
+            guild=None,
+            author=SimpleNamespace(id=55, bot=False, display_name="유저", __str__=lambda s: "user55"),
+            content="플레타야 최신 AI 소식 알려줘",
+            attachments=[],
+            stickers=[],
+            mentions=[],
+            reference=None,
+            embeds=[],
+            channel=SimpleNamespace(id=777, typing=MagicMock(return_value=typing_ctx)),
+            reply=AsyncMock(),
+        )
+        meta = {
+            "user_id": 55,
+            "character_id": 1,
+            "path_mode": "agent",
+            "trace_id": 42,
+            "grounded": True,
+        }
+        ai_reply = (
+            "최신 AI 동향 요약입니다. 검색 근거를 바탕으로 핵심 변화와 활용 포인트를 차근차근 정리해 드렸어요.",
+            {"level_changed": False, "character_id": 1, "_meta": dict(meta)},
+        )
+        with patch("cogs.events.generate_response", new_callable=AsyncMock, return_value=ai_reply), \
+             patch.object(cog, "_schedule_maintenance") as mock_sched:
+            await cog.on_message(message)
+
+        message.reply.assert_awaited_once()
+        reply_view = message.reply.call_args.kwargs.get("view")
+        try:
+            self.assertIsInstance(reply_view, FeedbackView)
+            self.assertEqual(reply_view.trace_id, 42)
+        finally:
+            if reply_view is not None:
+                reply_view.stop()
+        mock_sched.assert_called_once()
+        self.assertEqual(mock_sched.call_args.args[0]["trace_id"], 42)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

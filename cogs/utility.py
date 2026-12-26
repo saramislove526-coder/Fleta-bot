@@ -1,12 +1,7 @@
 """유틸리티 명령어 모음: 채널 요약, 투표, 정보 조회, 번역, 수학 등"""
-import ast
 import asyncio
 import logging
-import math
-import operator
 import random
-import re
-from datetime import datetime, timezone, timedelta
 
 import discord
 from discord import app_commands
@@ -14,89 +9,9 @@ from discord.ext import commands
 
 from services.ai_service import _request_generation
 from utils.helpers import sanitize_mentions
+from utils.math_eval import safe_eval_math
 
 log = logging.getLogger(__name__)
-
-
-_SAFE_MATH_OPS = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-}
-_SAFE_UNARY_OPS = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
-_SAFE_MATH_NAMES = {
-    "pi": math.pi,
-    "e": math.e,
-}
-_SAFE_MATH_FUNCS = {
-    "sqrt": math.sqrt,
-    "abs": abs,
-    "round": round,
-    "sin": math.sin,
-    "cos": math.cos,
-    "tan": math.tan,
-    "log": math.log,
-    "log10": math.log10,
-    "log2": math.log2,
-    "pow": pow,
-    "floor": math.floor,
-    "ceil": math.ceil,
-    "min": min,
-    "max": max,
-}
-
-
-def safe_eval_math(expression: str) -> int | float:
-    """Safely evaluate basic math expressions using AST without eval()."""
-    expr = (expression or "").strip()
-    if not expr or len(expr) > 200:
-        raise ValueError("Expression empty or too long")
-    node = ast.parse(expr, mode="eval")
-
-    def _eval(n: ast.AST, depth: int = 0) -> int | float:
-        if depth > 25:
-            raise ValueError("Expression too complex")
-        if isinstance(n, ast.Expression):
-            return _eval(n.body, depth + 1)
-        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
-            return n.value
-        if isinstance(n, ast.Name):
-            if n.id in _SAFE_MATH_NAMES:
-                return _SAFE_MATH_NAMES[n.id]
-            raise ValueError(f"Unknown name: {n.id}")
-        if isinstance(n, ast.UnaryOp) and type(n.op) in _SAFE_UNARY_OPS:
-            return _SAFE_UNARY_OPS[type(n.op)](_eval(n.operand, depth + 1))
-        if isinstance(n, ast.BinOp) and type(n.op) in _SAFE_MATH_OPS:
-            left = _eval(n.left, depth + 1)
-            right = _eval(n.right, depth + 1)
-            if isinstance(n.op, ast.Pow):
-                if abs(right) > 1000 or (abs(left) > 10000 and abs(right) > 20):
-                    raise ValueError("Exponent too large")
-            return _SAFE_MATH_OPS[type(n.op)](left, right)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and not n.keywords:
-            func = _SAFE_MATH_FUNCS.get(n.func.id)
-            if func is None:
-                raise ValueError(f"Unknown function: {n.func.id}")
-            args = [_eval(arg, depth + 1) for arg in n.args]
-            if not args or len(args) > 10:
-                raise ValueError("Invalid argument count")
-            if n.func.id == "pow" and len(args) == 2:
-                if abs(args[1]) > 1000 or (abs(args[0]) > 10000 and abs(args[1]) > 20):
-                    raise ValueError("Exponent too large")
-            return func(*args)
-        raise ValueError("Unsupported expression")
-
-    result = _eval(node)
-    if not isinstance(result, (int, float)) or math.isnan(result) or math.isinf(result):
-        raise ValueError("Invalid numeric result")
-    return result
 
 
 class Utility(commands.Cog):
@@ -184,7 +99,8 @@ class Utility(commands.Cog):
         embed = discord.Embed(title=f"📌 {guild.name} 서버 정보", color=discord.Color.green())
         if guild.icon:
             embed.set_thumbnail(url=guild.icon.url)
-        embed.add_field(name="👑 서버장", value=str(guild.owner) if guild.owner else "알 수 없음", inline=True)
+        owner_val = str(guild.owner) if guild.owner else (f"<@{guild.owner_id}>" if getattr(guild, "owner_id", None) else "알 수 없음")
+        embed.add_field(name="👑 서버장", value=owner_val, inline=True)
         embed.add_field(name="👥 멤버 수", value=f"{guild.member_count}명", inline=True)
         embed.add_field(name="💬 채널 수", value=f"텍스트 {len(guild.text_channels)} / 음성 {len(guild.voice_channels)}", inline=True)
         embed.add_field(name="🎭 역할 수", value=f"{len(guild.roles)}개", inline=True)

@@ -16,9 +16,7 @@ jobs:
       - run: python -m compileall -q .
       - run: python -m unittest discover -s tests -v
       - run: |
-          cmp "services/ai_service.py" "Fleta bot/services/ai_service.py"
-          cmp "services/prompt_builder.py" "Fleta bot/services/prompt_builder.py"
-          cmp "database/database.py" "Fleta bot/database/database.py"
-          cmp "cogs/admin.py" "Fleta bot/cogs/admin.py"
-          cmp "cogs/events.py" "Fleta bot/cogs/events.py"
-          cmp "cogs/help.py" "Fleta bot/cogs/help.py"
+          find "Fleta bot" -type f -not -path '*/__pycache__/*' | sort | while IFS= read -r mirror_file; do
+            root_file="${mirror_file#Fleta bot/}"
+            cmp -s "$root_file" "$mirror_file" || { echo "Mismatch: $root_file vs $mirror_file"; exit 1; }
+          done

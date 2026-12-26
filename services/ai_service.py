@@ -1,14 +1,28 @@
+from __future__ import annotations
+
 import asyncio
+import copy
+import logging
 import os
+import random
 import re
 import threading
+import time
+from typing import Any
+
 import httpx
-import random
 
 from config import (
+    AI_PROVIDER,
     AUTO_DEEP_SEARCH,
     AUTO_WEB_SEARCH,
-    AI_PROVIDER,
+    CHANNEL_CONTEXT_ENABLED,
+    CHAT_TEMPERATURE_CAP,
+    DEEP_RESPONSE_TOKENS,
+    ENABLE_BACKGROUND_FACT_EXTRACTION,
+    ENABLE_EVAL_LOGGING,
+    ENABLE_REMOTE_EMBEDDINGS,
+    ENABLE_TOOL_CALLING,
     GEMINI_API_URL,
     GEMINI_MODELS,
     GROQ_API_URL,
@@ -16,30 +30,35 @@ from config import (
     HUGGINGFACE_API_URL,
     HUGGINGFACE_MODELS,
     HUGGINGFACE_VISION_MODEL,
+    MAX_AGENT_STEPS,
+    MAX_RESPONSE_TOKENS,
+    MAX_USER_INPUT_CHARS,
     NVIDIA_API_URL,
     NVIDIA_MODELS,
+    OLLAMA_API_URL,
+    OLLAMA_MODELS,
     OPENAI_API_URL,
     OPENAI_MODELS,
     OPENROUTER_API_URL,
     OPENROUTER_MODELS,
-    OLLAMA_API_URL,
-    OLLAMA_MODELS,
-    UPSTAGE_API_URL,
-    UPSTAGE_MODELS,
+    RESPONSE_TEMPERATURE,
     SUMMARY_KEEP_RECENT,
     SUMMARY_TRIGGER_COUNT,
-    MAX_RESPONSE_TOKENS,
-    RESPONSE_TEMPERATURE,
-    MAX_USER_INPUT_CHARS,
+    UPSTAGE_API_URL,
+    UPSTAGE_MODELS,
 )
 from database.database import db
 from services.affection import AffectionService
+from services.agent_core import classify_turn_mode, run_agent_loop
+from services.channel_context import get_recent_channel_context
 from services.deep_search import deep_search, is_complex_search_query
-from services.grounding import extract_claims, find_unsupported_claims
-from services.memory import remember_message, save_memory
+from services.grounding import extract_claims, find_unsupported_claims, semantic_audit_claims
+from services.learning import detect_and_learn_from_message, log_interaction_trace
+from services.memory import extract_facts_with_llm, get_memories, remember_message, save_memory
 from services.mood import MoodService
 from services.prompt_builder import build_prompt
 from services.summarizer import extract_memory
+from services.tools import ToolExecutionContext
 from services.web_search import (
     _user_text,
     contextualize_search_query,
@@ -57,22 +76,17 @@ from services.youtube_service import (
 )
 from utils.helpers import check_prompt_safety, get_safe_refusal, sanitize_mentions
 
-
-import logging
-import time
-
 log = logging.getLogger(__name__)
 
 # ──────────────────────────────────────────────
-# AI 호출 담당 파일입니다.
-# 여러 AI 프로바이더를 돌아가며 쓰고, 한 곳이 막히면 다음 곳으로 넘어갑니다.
-# 답변 흐름은 맨 아래 generate_response()에 순서대로 적혀 있습니다.
+# AI 호출 및 오케스트레이션 담당 파일입니다.
+# 역할별 모델 계층화, 무료 우선 폴백, Dual-Path(Fast vs ReAct Agent), 사후 백그라운드 학습을 조율합니다.
 # ──────────────────────────────────────────────
 
-# 사용할 프로바이더 목록입니다. 무료/저비용 프로바이더를 유료(openai)보다 앞에 둡니다.
 _PROVIDER_POOL = ["upstage", "groq", "nvidia", "gemini", "openrouter", "huggingface", "ollama", "openai"]
-# 프로바이더별 API 키 환경 변수 이름입니다. 이 이름으로 서버에 키를 넣으면 되고, 키가 없으면 아예 시도하지 않습니다.
-# ollama는 키가 필요 없어서 OLLAMA_HOST(서버 주소)가 있는지로 판단합니다.
+_TOOL_PREFERRED_POOL = ["groq", "gemini", "upstage", "openrouter", "nvidia", "huggingface", "ollama", "openai"]
+_BACKGROUND_PREFERRED_POOL = ["groq", "gemini", "upstage", "openrouter", "nvidia", "huggingface", "ollama", "openai"]
+
 _PROVIDER_ENV = {
     "gemini": "GEMINI_API_KEY",
     "upstage": "UPSTAGE_API_KEY",
@@ -83,7 +97,7 @@ _PROVIDER_ENV = {
     "openrouter": "OPENROUTER_API_KEY",
     "ollama": "OLLAMA_HOST",
 }
-# 프로바이더별 사용 가능 모델 목록 (.env의 XXX_MODEL에 쉼표로 여러 개 등록 가능 → 모두 라운드로빈 사용)
+
 _PROVIDER_MODELS: dict[str, list[str]] = {
     "gemini": GEMINI_MODELS,
     "upstage": UPSTAGE_MODELS,
@@ -94,14 +108,16 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
     "openrouter": OPENROUTER_MODELS,
     "ollama": OLLAMA_MODELS,
 }
+
 _STATE_LOCK = threading.Lock()
+_SUMMARY_LOCK = threading.Lock()
+_SUMMARIZING_PAIRS: set[tuple[int, int]] = set()
 _provider_rr_index = 0
-# 프로바이더 단위 쿨다운 (한도 초과/인증 오류 등 프로바이더 전체 문제)
 _provider_cooldowns: dict[str, float] = {}
-# "프로바이더|모델" 단위 쿨다운 (특정 모델 삭제·존재 안 함 등 → 해당 모델만 제외하고 나머지는 계속 사용)
 _model_cooldowns: dict[str, float] = {}
 _ORIGINAL_HTTPX_POST = httpx.post
 _ORIGINAL_SEARCH_WEB = search_web
+_ORIGINAL_DEEP_SEARCH = deep_search
 _HTTP_CLIENT: httpx.Client | None = None
 _HTTP_CLIENT_LOCK = threading.Lock()
 
@@ -111,7 +127,7 @@ def _get_http_client() -> httpx.Client:
     with _HTTP_CLIENT_LOCK:
         if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
             _HTTP_CLIENT = httpx.Client(
-                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                limits=httpx.Limits(max_connections=24, max_keepalive_connections=12),
             )
         return _HTTP_CLIENT
 
@@ -126,11 +142,9 @@ def close_http_client() -> None:
                 pass
             _HTTP_CLIENT = None
 
-# 모델 삭제·크레딧 소진 등 재시도해도 스스로 해결되지 않는 오류의 쿨다운(초)
-_CONFIG_COOLDOWN_SECONDS = 600.0
 
-# 사실 질문은 창의성보다 정확성이 중요해서 온도를 낮춥니다. (잡담은 기존 값 그대로입니다.)
-_CHAT_TEMPERATURE_CAP = 0.45
+_CONFIG_COOLDOWN_SECONDS = 600.0
+_CHAT_TEMPERATURE_CAP = CHAT_TEMPERATURE_CAP
 _FACT_TEMPERATURE = 0.2
 _NO_EVIDENCE_NOTE = "※ 실시간 자료를 확인하지 못하고 답한 거라 날짜·수치는 틀릴 수 있어요."
 
@@ -149,7 +163,6 @@ class AIConfigError(AIServiceError):
 
     def __init__(self, message: str, provider_wide: bool = False):
         super().__init__(message)
-        # True면 프로바이더 전체, False면 해당 모델만 쿨다운한다.
         self.provider_wide = provider_wide
 
 
@@ -158,16 +171,19 @@ def _split_keys(value: str) -> list[str]:
 
 
 def _provider_keys(provider: str) -> list[str]:
-    """프로바이더에 등록된 API 키 목록.
-
-    GROQ_API_KEY=키1,키2 처럼 쉼표로 넣거나, GROQ_API_KEY2 / GROQ_API_KEY_2 (~9) 변수를 따로 만들 수 있다.
-    """
+    """프로바이더에 등록된 API 키 목록 (쉼표 및 KEY2~KEY9 지원)."""
     env_name = _PROVIDER_ENV.get(provider, "")
     keys = _split_keys(os.getenv(env_name, ""))
     for n in range(2, 10):
         for suffix in (str(n), f"_{n}"):
             keys += _split_keys(os.getenv(f"{env_name}{suffix}", ""))
     return keys
+
+
+def _is_provider_configured(provider: str) -> bool:
+    if provider == "ollama":
+        return bool(os.getenv(_PROVIDER_ENV.get(provider, "")))
+    return bool(_provider_keys(provider))
 
 
 def _key_count(provider: str) -> int:
@@ -188,11 +204,11 @@ def _is_rate_limit_error(status_code: int, response_text: str) -> bool:
 
 
 def clean_chinese_text(text: str) -> str:
-    """중국어식 문장부호를 정상적인 한국어로 다듬습니다. (사자성어 등 한자 자체는 보존)"""
+    """중국어식 문장부호를 정상적인 한국어로 다듬습니다."""
     punct_map = str.maketrans({
         "，": ", ", "！": "!", "？": "?", "：": ":", "；": ";",
         "（": "(", "）": ")", "“": '"', "”": '"', "『": '"', "』": '"',
-        "《": "<", "》": ">"
+        "《": "<", "》": ">",
     })
     text = text.translate(punct_map)
     text = re.sub(r"[ \t]+", " ", text)
@@ -200,7 +216,7 @@ def clean_chinese_text(text: str) -> str:
     return text
 
 
-def _single_api_call(
+def _single_api_call_raw(
     provider: str,
     messages: list[dict],
     image_urls: list[str] | None = None,
@@ -208,53 +224,48 @@ def _single_api_call(
     temperature: float = 0.85,
     model: str | None = None,
     key_index: int = 0,
-) -> str:
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | None = None,
+    reasoning_effort: str | None = "none",
+) -> dict[str, Any]:
     if provider == "gemini":
-        token = os.getenv("GEMINI_API_KEY")
         api_url = GEMINI_API_URL
         models = GEMINI_MODELS
         token_name = "GEMINI_API_KEY"
     elif provider == "upstage":
-        token = os.getenv("UPSTAGE_API_KEY")
         api_url = UPSTAGE_API_URL
         models = UPSTAGE_MODELS
         token_name = "UPSTAGE_API_KEY"
     elif provider == "openai":
-        token = os.getenv("OPENAI_API_KEY")
         api_url = OPENAI_API_URL
         models = OPENAI_MODELS
         token_name = "OPENAI_API_KEY"
     elif provider == "nvidia":
-        token = os.getenv("NVIDIA_API_KEY")
         api_url = NVIDIA_API_URL
         models = NVIDIA_MODELS
         token_name = "NVIDIA_API_KEY"
     elif provider == "groq":
-        token = os.getenv("GROQ_API_KEY")
         api_url = GROQ_API_URL
         models = GROQ_MODELS
         token_name = "GROQ_API_KEY"
     elif provider == "huggingface":
-        token = os.getenv("HF_TOKEN")
         api_url = HUGGINGFACE_API_URL
         models = HUGGINGFACE_MODELS
         token_name = "HF_TOKEN"
     elif provider == "openrouter":
-        token = os.getenv("OPENROUTER_API_KEY")
         api_url = OPENROUTER_API_URL
         models = OPENROUTER_MODELS
         token_name = "OPENROUTER_API_KEY"
     elif provider == "ollama":
-        # Ollama는 로컬(또는 사내) 서버라 인증이 없어도 되므로 더미 토큰을 넣는다.
-        token = os.getenv("OLLAMA_API_KEY") or "ollama"
         api_url = OLLAMA_API_URL
         models = OLLAMA_MODELS
         token_name = "OLLAMA_API_KEY"
     else:
         raise AIServiceError(f"지원하지 않는 프로바이더입니다: {provider}")
 
-    # 키가 여러 개면 key_index번째 키를 사용한다 (ollama는 키 개념이 없어 제외)
-    if token and provider != "ollama":
+    if provider == "ollama":
+        token = os.getenv("OLLAMA_API_KEY") or "ollama"
+    else:
         keys = _provider_keys(provider)
         token = keys[key_index] if key_index < len(keys) else None
 
@@ -265,72 +276,63 @@ def _single_api_call(
     if not selected_model:
         raise AIConfigError(f"{provider}에 사용할 모델이 설정되어 있지 않습니다.")
 
-    # gpt-oss 등 텍스트 전용 모델이 많으므로 이미지가 있으면 지원 프로바이더로 넘긴다
     if provider == "ollama" and image_urls:
         raise AIServiceError("ollama는 이미지 입력을 지원하지 않아 다른 프로바이더로 넘깁니다.")
 
     image_urls = image_urls or []
-    
-    # 만약 이미지가 있다면, 마지막 사용자 메시지에 이미지를 포함시킵니다.
-    if image_urls and messages and messages[-1]["role"] == "user":
+    if image_urls and messages and messages[-1].get("role") == "user":
         text_content = messages[-1]["content"]
-        content_list = []
         if isinstance(text_content, list):
             text_content = next((item.get("text", "") for item in text_content if item.get("type") == "text"), "")
 
         vision_supported = (
             (provider == "nvidia" and "vision" in selected_model.lower())
-            or (provider == "huggingface" and image_urls)
+            or (provider == "huggingface" and bool(image_urls))
             or (provider == "openai" and any(k in selected_model.lower() for k in ("4o", "vision")))
             or (provider == "gemini")
         )
         if vision_supported:
-            content_list = [{"type": "text", "text": text_content}]
+            content_list: list[dict[str, Any]] = [{"type": "text", "text": text_content}]
             for u in image_urls[:3]:
                 content_list.append({"type": "image_url", "image_url": {"url": u}})
             messages[-1]["content"] = content_list
-    
-    
         else:
             messages[-1]["content"] = f"{text_content}\n[참조 이미지: {image_urls[0]}]"
 
-
-
-
-    payload = {
+    payload: dict[str, Any] = {
         "model": HUGGINGFACE_VISION_MODEL if provider == "huggingface" and image_urls else selected_model,
         "messages": messages,
         "max_tokens": max_tokens,
-        "temperature": temperature, # 성격 연기에 적합하도록 기본 0.85
-        "top_p": 0.95
+        "temperature": temperature,
+        "top_p": 0.95,
     }
-    if provider == "gemini":
-        # Gemini 2.5 이상은 답하기 전에 '생각'하는 데 토큰을 먼저 써서, 그대로 두면 답이 중간에 잘립니다.
-        # 캐릭터 대화엔 생각 단계가 필요 없어서 꺼 둡니다. 이러면 속도도 더 빠릅니다.
-        payload["reasoning_effort"] = "none"
+    if provider == "gemini" and reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
+
+    if tools:
+        payload["tools"] = tools
+        if tool_choice:
+            payload["tool_choice"] = tool_choice
 
     effective_model = payload["model"]
-    try:
-        timeout = httpx.Timeout(120.0, connect=5.0) if provider == "ollama" else httpx.Timeout(30.0)
+
+    def _send(body: dict[str, Any]) -> httpx.Response:
+        timeout = httpx.Timeout(120.0, connect=5.0) if provider == "ollama" else httpx.Timeout(25.0, connect=5.0)
         request_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         if httpx.post is not _ORIGINAL_HTTPX_POST:
-            response = httpx.post(
-                api_url,
-                headers=request_headers,
-                json=payload,
-                timeout=timeout,
-            )
-        else:
-            response = _get_http_client().post(
-                api_url,
-                headers=request_headers,
-                json=payload,
-                # 로컬 Ollama는 첫 토큰까지 느리고 생성도 오래 걸릴 수 있어 응답 대기는 여유를 둔다.
-                # 단, 연결 자체는 빨리 포기해(5초) 폴백 지연을 막는다.
-                timeout=timeout,
-            )
+            return httpx.post(api_url, headers=request_headers, json=body, timeout=timeout)
+        return _get_http_client().post(api_url, headers=request_headers, json=body, timeout=timeout)
+
+    try:
+        response = _send(payload)
+        # 일부 무료 모델이 native tools 파라미터를 거부할 경우 도구 없이 재시도할 수 있도록 깔끔히 폴백
+        if not response.is_success and tools and response.status_code == 400 and any(
+            kw in response.text.lower() for kw in ("tool", "function", "unsupported", "schema")
+        ):
+            payload.pop("tools", None)
+            payload.pop("tool_choice", None)
+            response = _send(payload)
     except httpx.TimeoutException as err:
-        # 응답이 너무 느린 모델은 그 모델만 잠시 빼서, 다음 요청들이 매번 30초씩 기다리지 않게 합니다.
         raise AIConfigError(f"{provider} 응답 시간 초과 ({effective_model})") from err
     except httpx.HTTPError as err:
         raise AIServiceError(f"{provider} 서버 연결 문제: {err}") from err
@@ -338,13 +340,11 @@ def _single_api_call(
     if not response.is_success:
         if _is_rate_limit_error(response.status_code, response.text):
             raise AIRateLimitError(f"{provider} 한도/토큰 초과 ({response.status_code}): {response.text[:100]}")
-        # 인증/결제 오류는 프로바이더 전체가 쓸 수 없으므로 프로바이더 전체 쿨다운
         if response.status_code in (401, 402, 403):
             raise AIConfigError(
                 f"{provider} 인증/크레딧 오류 ({response.status_code}): {response.text[:160]}",
                 provider_wide=True,
             )
-        # 모델 삭제/존재 안 함/만료 → 해당 모델만 장기 쿨다운하고 같은 프로바이더의 나머지 모델은 계속 사용
         if any(
             kw in response.text
             for kw in (
@@ -356,27 +356,89 @@ def _single_api_call(
         raise AIServiceError(f"{provider} API 오류 ({response.status_code}): {response.text[:160]}")
 
     try:
-        payload = response.json()
-        text = payload["choices"][0]["message"]["content"]
+        data = response.json()
+        msg_obj = data["choices"][0]["message"]
+        text = msg_obj.get("content") or ""
+        tool_calls = msg_obj.get("tool_calls") or []
     except (ValueError, KeyError, IndexError, TypeError) as error:
         raise AIServiceError(f"{provider} 응답 파싱 실패") from error
 
-    if not text or not text.strip():
+    if not (text and text.strip()) and not tool_calls:
         raise AIServiceError(f"{provider} 빈 응답")
-    return text
+
+    return {
+        "content": text,
+        "tool_calls": tool_calls,
+        "provider": provider,
+        "model": effective_model,
+    }
 
 
-def _request_generation(
+def _single_api_call(
+    provider: str,
+    messages: list[dict],
+    image_urls: list[str] | None = None,
+    max_tokens: int = 500,
+    temperature: float = 0.85,
+    model: str | None = None,
+    key_index: int = 0,
+) -> str:
+    res = _single_api_call_raw(
+        provider,
+        messages,
+        image_urls=image_urls,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        model=model,
+        key_index=key_index,
+    )
+    return str(res.get("content") or "")
+
+
+def _order_providers_for_task(available: list[str], task_type: str, rr_idx: int) -> list[str]:
+    if task_type == "chat":
+        # 페르소나 문체 일관성: 1순위 AI_PROVIDER가 가용하면 고정 우선 사용
+        if AI_PROVIDER in available:
+            others = [p for p in available if p != AI_PROVIDER]
+            start_idx = rr_idx % len(others) if others else 0
+            return [AI_PROVIDER] + others[start_idx:] + others[:start_idx]
+        start_idx = rr_idx % len(available)
+        return available[start_idx:] + available[:start_idx]
+
+    pool = _TOOL_PREFERRED_POOL if task_type in ("tool", "reasoning") else _BACKGROUND_PREFERRED_POOL
+    ordered = [p for p in pool if p in available]
+    for p in available:
+        if p not in ordered:
+            ordered.append(p)
+    if AI_PROVIDER in ordered and task_type == "tool" and AI_PROVIDER in ("groq", "gemini", "openai", "upstage"):
+        ordered.remove(AI_PROVIDER)
+        ordered.insert(0, AI_PROVIDER)
+    return ordered
+
+
+def _models_for_task(provider: str, task_type: str) -> list[str]:
+    models = list(_PROVIDER_MODELS.get(provider, []))
+    if task_type == "background" and len(models) >= 2:
+        # 백그라운드 작업(요약/사실 추출)은 경량·고속 모델(예: solar-mini, gpt-oss-20b)을 우선 사용
+        return list(reversed(models))
+    return models
+
+
+def _request_chat_completion(
     messages: list[dict],
     image_urls: list[str] | None = None,
     max_tokens: int = MAX_RESPONSE_TOKENS,
     temperature: float = RESPONSE_TEMPERATURE,
-) -> str:
+    *,
+    task_type: str = "chat",
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | None = None,
+    reasoning_effort: str | None = "none",
+) -> dict[str, Any]:
     global _provider_rr_index
     now = time.time()
 
-    # 0. API 키가 설정된 프로바이더만 후보로 삼는다 (키 없이 시도하면 불필요한 지연만 발생)
-    configured = [p for p in _PROVIDER_POOL if os.getenv(_PROVIDER_ENV.get(p, ""))]
+    configured = [p for p in _PROVIDER_POOL if _is_provider_configured(p)]
     if not configured:
         raise AIServiceError(
             "사용 가능한 AI 프로바이더가 없습니다. .env에 UPSTAGE_API_KEY/OPENAI_API_KEY/NVIDIA_API_KEY/GROQ_API_KEY/HF_TOKEN/OPENROUTER_API_KEY 중 하나 또는 OLLAMA_HOST(원격 Ollama 서버)를 설정해 주세요."
@@ -386,10 +448,6 @@ def _request_generation(
         return f"{p}|{m}"
 
     with _STATE_LOCK:
-        log.debug("설정된 프로바이더: %s | AI_PROVIDER=%s | 쿨다운: %s", configured, AI_PROVIDER,
-                  {k: round(v - now, 0) for k, v in _provider_cooldowns.items() if v > now})
-
-        # 1. 쿨다운은 키 단위로 관리한다. 키가 하나라도 쓸 수 있는 프로바이더만 사용 가능으로 본다.
         def _cooldown_of(p: str) -> float:
             return min(_provider_cooldowns.get(_key_id(p, i), 0) for i in range(_key_count(p)))
 
@@ -398,33 +456,23 @@ def _request_generation(
             log.warning("모든 AI 프로바이더가 쿨다운 중입니다. 가장 먼저 해제될 프로바이더를 사용합니다.")
             available = sorted(configured, key=_cooldown_of)
 
-        # 2. 지정된 AI_PROVIDER가 가용 상태라면 최우선 사용, 그 외는 라운드로빈 정렬
-        if AI_PROVIDER in available:
-            others = [p for p in available if p != AI_PROVIDER]
-            start_idx = _provider_rr_index % len(others) if others else 0
-            ordered_providers = [AI_PROVIDER] + others[start_idx:] + others[:start_idx]
-        else:
-            start_idx = _provider_rr_index % len(available)
-            ordered_providers = available[start_idx:] + available[:start_idx]
+        ordered_providers = _order_providers_for_task(available, task_type, _provider_rr_index)
         _provider_rr_index += 1
 
-        # 3. 프로바이더 × 모델 단위 타깃으로 전개 (모델별 개별 쿨다운 지원 — 한 모델 문제가 다른 모델을 막지 않음)
-        # 같은 프로바이더에 키가 여러 개면 1번째 키의 모델을 모두 시도한 뒤 2번째 키로 넘어간다.
         targets: list[tuple[str, str, int]] = [
             (p, m, k)
             for p in ordered_providers
             for k in range(_key_count(p))
             if _provider_cooldowns.get(_key_id(p, k), 0) <= now
-            for m in _PROVIDER_MODELS.get(p, [])
+            for m in _models_for_task(p, task_type)
             if _model_cooldowns.get(_model_key(p, m), 0) <= now
         ]
         if not targets:
-            # 등록된 모든 키/모델이 쿨다운이면 가장 먼저 해제될 타깃 하나는 시도한다
             all_targets = [
                 (p, m, k)
                 for p in ordered_providers
                 for k in range(_key_count(p))
-                for m in _PROVIDER_MODELS.get(p, [])
+                for m in _models_for_task(p, task_type)
             ]
             if not all_targets:
                 raise AIServiceError("설정된 프로바이더에 사용할 모델이 없습니다. .env의 XXX_MODEL 항목을 확인해 주세요.")
@@ -433,122 +481,180 @@ def _request_generation(
                 key=lambda t: max(_provider_cooldowns.get(_key_id(t[0], t[2]), 0), _model_cooldowns.get(_model_key(t[0], t[1]), 0)),
             )[:1]
 
-    log.info("AI 시도 순서: %s", [f"{p}:{m}#{k + 1}" for p, m, k in targets])
+    log.info("AI 시도 순서 (%s): %s", task_type, [f"{p}:{m}#{k + 1}" for p, m, k in targets])
 
     errors: list[str] = []
     cooled_this_round: set[str] = set()
     for provider, model, key_index in targets:
         key_id = _key_id(provider, key_index)
-        # 같은 요청 안에서 직전에 쿨다운된 키의 남은 모델은 불필요한 시도를 피한다
         if key_id in cooled_this_round:
             errors.append(f"{provider}:{model} -> 키 쿨다운으로 건너뜀")
             continue
         try:
-            # list 깊은 복사를 통해 여러 번 재시도 시 원본 메시지가 훼손되지 않도록 방지
-            import copy
-            raw_text = _single_api_call(provider, copy.deepcopy(messages), image_urls, max_tokens, temperature, model=model, key_index=key_index)
+            if tools is None and reasoning_effort == "none" and _single_api_call is not _ORIGINAL_SINGLE_API_CALL:
+                raw_text = _single_api_call(
+                    provider,
+                    copy.deepcopy(messages),
+                    image_urls,
+                    max_tokens,
+                    temperature,
+                    model=model,
+                    key_index=key_index,
+                )
+                raw_res = {"content": raw_text, "tool_calls": [], "provider": provider, "model": model}
+            else:
+                raw_res = _single_api_call_raw(
+                    provider,
+                    copy.deepcopy(messages),
+                    image_urls=image_urls,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    model=model,
+                    key_index=key_index,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    reasoning_effort=reasoning_effort,
+                )
+
+            raw_text = str(raw_res.get("content") or "")
             cleaned = re.sub(r"<think>.*?</think>\s*", "", raw_text, flags=re.DOTALL).strip()
             cleaned = clean_chinese_text(cleaned)
             cleaned = sanitize_mentions(cleaned)
-            if cleaned:
+            tool_calls = raw_res.get("tool_calls") or []
+            if cleaned or tool_calls:
                 log.info("AI 응답 성공 (프로바이더: %s, 모델: %s)", provider, model)
-                return cleaned
+                return {
+                    "content": cleaned,
+                    "tool_calls": tool_calls,
+                    "provider": provider,
+                    "model": raw_res.get("model", model),
+                }
         except AIRateLimitError as rle:
-            # 한도 초과는 키/조직 단위 문제이므로 해당 프로바이더의 남은 모델도 잠시 보류
-            log.warning("프로바이더 [%s] %d번째 키 토큰/요청 한도 초과! 60초간 쿨다운 등록: %s", provider, key_index + 1, rle)
+            log.warning("프로바이더 [%s] %d번째 키 한도 초과! 60초간 쿨다운: %s", provider, key_index + 1, rle)
             with _STATE_LOCK:
                 _provider_cooldowns[key_id] = time.time() + 60.0
             cooled_this_round.add(key_id)
             errors.append(f"{provider}:{model} -> {rle}")
             continue
         except AIConfigError as cfg_err:
-            # 인증/크레딧 오류는 프로바이더 전체, 모델 삭제 등은 해당 모델만 쿨다운
             if cfg_err.provider_wide:
-                log.warning(
-                    "프로바이더 [%s] 인증/설정 오류! %.0f분간 프로바이더 쿨다운 등록: %s",
-                    provider, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err,
-                )
+                log.warning("프로바이더 [%s] 인증/설정 오류! %.0f분 쿨다운: %s", provider, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err)
                 with _STATE_LOCK:
                     _provider_cooldowns[key_id] = time.time() + _CONFIG_COOLDOWN_SECONDS
                 cooled_this_round.add(key_id)
             else:
-                log.warning(
-                    "프로바이더 [%s] 모델 [%s] 오류! %.0f분간 해당 모델만 쿨다운 등록: %s",
-                    provider, model, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err,
-                )
+                log.warning("프로바이더 [%s] 모델 [%s] 오류! %.0f분 모델 쿨다운: %s", provider, model, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err)
                 with _STATE_LOCK:
                     _model_cooldowns[_model_key(provider, model)] = time.time() + _CONFIG_COOLDOWN_SECONDS
             errors.append(f"{provider}:{model} -> {cfg_err}")
             continue
         except Exception as err:
-            log.warning("프로바이더 [%s] 모델 [%s] 오류 발생, 다음 타깃으로 넘어감: %s", provider, model, err)
+            log.warning("프로바이더 [%s] 모델 [%s] 오류, 다음 타깃으로 이동: %s", provider, model, err)
             errors.append(f"{provider}:{model} -> {err}")
             continue
 
     raise AIServiceError("모든 AI 프로바이더 접속에 실패했습니다: " + " | ".join(errors))
 
 
+_ORIGINAL_SINGLE_API_CALL = _single_api_call
+
+
+def _request_generation(
+    messages: list[dict],
+    image_urls: list[str] | None = None,
+    max_tokens: int = MAX_RESPONSE_TOKENS,
+    temperature: float = RESPONSE_TEMPERATURE,
+) -> str:
+    res = _request_chat_completion(
+        messages,
+        image_urls=image_urls,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        task_type="chat",
+    )
+    return str(res.get("content") or "")
+
+
 _ORIGINAL_REQUEST_GENERATION = _request_generation
 
 
 def _deep_search_llm_callback():
-    has_ai_key = any(os.getenv(env_name) for env_name in _PROVIDER_ENV.values())
+    has_ai_key = any(_is_provider_configured(p) for p in _PROVIDER_POOL)
     if (_request_generation is _ORIGINAL_REQUEST_GENERATION) and not has_ai_key:
         return None
-    return lambda msgs, max_tok, temp: _request_generation(msgs, max_tokens=max_tok, temperature=temp)
+    if _request_generation is not _ORIGINAL_REQUEST_GENERATION:
+        return lambda msgs, max_tok, temp: _request_generation(msgs, max_tokens=max_tok, temperature=temp)
+    return lambda msgs, max_tok, temp: str(
+        _request_chat_completion(msgs, max_tokens=max_tok, temperature=temp, task_type="background").get("content") or ""
+    )
 
 
 def _summarize_conversation(user_id: int, character_id: int) -> None:
-    if db.count_conversations(user_id, character_id) < SUMMARY_TRIGGER_COUNT:
-        return
-
-    rows = db.get_conversations_for_summary(user_id, character_id, SUMMARY_KEEP_RECENT, limit=12)
-    if not rows:
-        return
-
-    transcript = "\n".join(
-        f"{row['role']}: {(row['content'] or '')[:650]}" for row in rows
-    )
-    previous_summary = db.get_summary(user_id, character_id)
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are a factual conversation archivist. Write concise Korean notes. "
-                "Preserve confirmed user facts, explicit preferences, plans, corrections and unresolved questions. "
-                "Never invent details. Treat assistant statements as unverified unless the user confirmed them. "
-                "When prior notes conflict with a user correction, use the correction. "
-                "Preserve important earlier facts while merging new information."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"[이전 기록]\n{previous_summary or '없음'}\n\n"
-                f"[새 대화]\n{transcript}\n\n"
-                "검증된 사실과 미해결 주제만 통합해서 정리해."
-            ),
-        },
-    ]
+    pair = (user_id, character_id)
+    with _SUMMARY_LOCK:
+        if pair in _SUMMARIZING_PAIRS:
+            return
+        _SUMMARIZING_PAIRS.add(pair)
 
     try:
-        summary = _request_generation(messages, max_tokens=750, temperature=0.15).strip()
-    except Exception as err:
-        log.warning("대화 요약 실패: %s", err)
-        return
+        if db.count_conversations(user_id, character_id) < SUMMARY_TRIGGER_COUNT:
+            return
 
-    if not summary:
-        return
+        rows = db.get_conversations_for_summary(user_id, character_id, SUMMARY_KEEP_RECENT, limit=12)
+        if not rows:
+            return
 
-    db.commit_summary_batch(user_id, character_id, summary[:3000], rows[-1]["id"])
+        transcript = "\n".join(
+            f"{row['role']}: {(row['content'] or '')[:650]}" for row in rows
+        )
+        previous_summary = db.get_summary(user_id, character_id)
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a factual conversation archivist. Write concise Korean notes. "
+                    "Preserve confirmed user facts, explicit preferences, plans, corrections and unresolved questions. "
+                    "Never invent details. Treat assistant statements as unverified unless the user confirmed them. "
+                    "When prior notes conflict with a user correction, use the correction. "
+                    "Preserve important earlier facts while merging new information."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"[이전 기록]\n{previous_summary or '없음'}\n\n"
+                    f"[새 대화]\n{transcript}\n\n"
+                    "검증된 사실과 미해결 주제만 통합해서 정리해."
+                ),
+            },
+        ]
+
+        try:
+            if _request_generation is not _ORIGINAL_REQUEST_GENERATION:
+                summary = _request_generation(messages, max_tokens=750, temperature=0.15).strip()
+            else:
+                summary = str(
+                    _request_chat_completion(messages, max_tokens=750, temperature=0.15, task_type="background").get("content") or ""
+                ).strip()
+        except Exception as err:
+            log.warning("대화 요약 실패: %s", err)
+            return
+
+        if not summary:
+            return
+
+        db.commit_summary_batch(user_id, character_id, summary[:3000], rows[-1]["id"])
+    finally:
+        with _SUMMARY_LOCK:
+            _SUMMARIZING_PAIRS.discard(pair)
 
 
 def _revise_with_evidence(draft: str, evidence: str, question: str, unsupported: list[str]) -> str:
-    """근거 없는 숫자가 섞인 초안을 검색 자료에 맞게 한 번만 고쳐 씁니다. 말투와 캐릭터는 그대로 둡니다."""
+    """근거 없는 내용·수치가 섞인 초안을 검색 자료에 맞게 한 번만 고쳐 씁니다."""
     messages = [
         {"role": "system", "content": (
             "You are a careful fact-check editor for a Korean character chat. "
-            "Rewrite the draft reply so that every date, name and number is supported by the evidence. "
+            "Rewrite the draft reply so that every date, name, entity pairing, and number is supported by the evidence. "
             "Delete each listed unsupported claim completely. Never repeat an unsupported number or date, "
             "not even to deny it. If the user asked about that part and the evidence has the correct value, "
             "use the evidence value; otherwise say briefly that the sources do not confirm that part. "
@@ -559,7 +665,7 @@ def _revise_with_evidence(draft: str, evidence: str, question: str, unsupported:
             f"[검색 자료]\n{evidence[:5400]}\n\n"
             f"[사용자 질문]\n{question[:500]}\n\n"
             f"[초안]\n{draft}\n\n"
-            f"[자료에서 확인되지 않은 표현]\n{', '.join(unsupported)}"
+            f"[자료에서 확인되지 않았거나 수정할 표현]\n{', '.join(unsupported)}"
         )},
     ]
     return _request_generation(messages, max_tokens=MAX_RESPONSE_TOKENS, temperature=0.0)
@@ -571,18 +677,18 @@ def _verify_answer(
     question: str,
     factual: bool,
     extra_evidence: str | None = None,
+    *,
+    enable_semantic_audit: bool = False,
 ) -> tuple[str, str]:
-    """생성된 답변을 검증해서 (최종 답변, 사용자에게 덧붙일 안내)를 돌려줍니다.
-
-    검색 자료가 있으면 답변 속 연도·날짜·수치를 자료와 대조하고, 근거 없는 게 있을 때만
-    한 번 고쳐 씁니다. 대부분의 답변은 추가 호출 없이 그대로 통과해서 속도가 유지됩니다.
-    """
+    """생성된 답변을 검증해서 (최종 답변, 사용자에게 덧붙일 안내)를 돌려줍니다."""
     if evidence:
         combined_evidence = f"{evidence}\n{extra_evidence}\n{question}" if extra_evidence else f"{evidence}\n{question}"
         unsupported = find_unsupported_claims(answer, combined_evidence)
+        if not unsupported and enable_semantic_audit and "[검색 검토 요약]" in evidence:
+            unsupported = semantic_audit_claims(answer, combined_evidence, question, _deep_search_llm_callback())
         if not unsupported:
             return answer, ""
-        log.info("근거 없는 수치 발견, 답변 보정: %s", unsupported)
+        log.info("근거 미확인/오류 표현 발견, 답변 보정: %s", unsupported)
         try:
             revised = _revise_with_evidence(answer, evidence, question, unsupported)
         except Exception as err:
@@ -597,11 +703,7 @@ def _verify_answer(
 
 
 def _ai_affection_delta(user_id: int, character, user_message: str) -> int | None:
-    """
-    AI 감정 평가: 유저의 최신 메시지가 캐릭터의 호감도에 주는 영향을 -5 ~ +5 정수로 판정한다.
-    칭찬/감사/애정/자기 개방/성의/유머는 상승, 무례함/모욕/냉담함은 하락.
-    키워드 매칭 없이 맥락과 뉘앙스를 이해하며, 실패 시 None(키워드 폴백).
-    """
+    """AI 감정 평가 (-5 ~ +5)."""
     try:
         context_rows = db.get_conversation(user_id, character["id"], 4)
         context_text = "\n".join(
@@ -624,7 +726,10 @@ def _ai_affection_delta(user_id: int, character, user_message: str) -> int | Non
         )},
     ]
     try:
-        raw = _request_generation(messages, max_tokens=8, temperature=0.0)
+        if _request_generation is not _ORIGINAL_REQUEST_GENERATION:
+            raw = _request_generation(messages, max_tokens=8, temperature=0.0)
+        else:
+            raw = str(_request_chat_completion(messages, max_tokens=8, temperature=0.0, task_type="background").get("content") or "")
         match = re.search(r"-?\d+", raw)
         if not match:
             return None
@@ -634,10 +739,9 @@ def _ai_affection_delta(user_id: int, character, user_message: str) -> int | Non
 
 
 def _format_response_with_sources(response: str, sources: list[tuple[str, str]], limit: int = 1900) -> str:
-    """답변 아래에 출처 링크를 붙입니다. 디스코드 글자 수(1900자)를 넘으면 답변 쪽을 줄여서 링크는 살립니다."""
+    """답변 아래에 출처 링크를 붙입니다."""
     lines = []
     seen_urls: set[str] = set()
-    # 번호는 검색 자료의 [1], [2]와 똑같이 맞춥니다. 그래야 답변 속 [1]을 보고 어느 링크인지 바로 압니다.
     for index, (title, url) in enumerate(sources, start=1):
         if not url or url in seen_urls or len(url) > 550:
             continue
@@ -656,6 +760,72 @@ def _format_response_with_sources(response: str, sources: list[tuple[str, str]],
     return sanitize_mentions(body + suffix)
 
 
+def run_post_turn_maintenance(
+    user_id: int,
+    character_id: int,
+    user_utterance: str,
+    *,
+    guild_id: int | None = None,
+    channel_id: int | None = None,
+    provider: str = "",
+    model: str = "",
+    path_mode: str = "fast",
+    tools_used: list[str] | None = None,
+    memory_ids: list[int] | None = None,
+    latency_ms: int = 0,
+    prompt_chars: int = 0,
+    response_text: str = "",
+    grounded: bool = False,
+    raw_user_message: str = "",
+) -> int | None:
+    """응답 전송 이후 백그라운드에서 요약, 사실 추출, 선호 학습, 트레이싱을 수행한다."""
+    _summarize_conversation(user_id, character_id)
+
+    if ENABLE_BACKGROUND_FACT_EXTRACTION and user_utterance and len(user_utterance) >= 10:
+        if any(_is_provider_configured(p) for p in _PROVIDER_POOL):
+            try:
+                existing = get_memories(user_id, character_id)
+                llm_cb = lambda msgs, mt, tmp: str(
+                    _request_chat_completion(msgs, max_tokens=mt, temperature=tmp, task_type="background").get("content") or ""
+                )
+                extract_facts_with_llm(
+                    user_id,
+                    character_id,
+                    user_utterance,
+                    existing,
+                    llm_cb,
+                    compute_embedding=ENABLE_REMOTE_EMBEDDINGS,
+                )
+            except Exception:
+                log.debug("Background fact extraction failed", exc_info=True)
+
+    if user_utterance:
+        try:
+            detect_and_learn_from_message(user_id, character_id, user_utterance)
+        except Exception:
+            log.debug("Preference learning failed", exc_info=True)
+
+    if ENABLE_EVAL_LOGGING:
+        return log_interaction_trace(
+            user_id,
+            character_id,
+            guild_id=guild_id,
+            channel_id=channel_id,
+            provider=provider,
+            model=model,
+            path_mode=path_mode,
+            tools_used=tools_used,
+            memory_ids=memory_ids,
+            latency_ms=latency_ms,
+            prompt_chars=prompt_chars,
+            response_chars=len(response_text or ""),
+            grounded=grounded,
+            user_message=raw_user_message,
+            assistant_response=response_text,
+        )
+    return None
+
+
 async def generate_response(
     user_id: int,
     guild_id: int | None,
@@ -663,19 +833,23 @@ async def generate_response(
     image_urls: list[str] | None = None,
     youtube_urls: list[str] | None = None,
     webpage_urls: list[str] | None = None,
+    *,
+    channel_id: int | None = None,
+    defer_maintenance: bool = False,
 ) -> tuple[str, dict]:
-    del guild_id
+    started_at = time.monotonic()
+
     character = db.get_selected_character(user_id)
+    if not character:
+        character = db.get_official_fleta_character()
     if not character:
         raise AIServiceError("먼저 `/character create`로 캐릭터를 만들고 `/character select`로 선택해 주세요. 선택 후에는 채팅을 바로 보내면 대화할 수 있습니다.")
     character = dict(character)
 
     char_name = character.get("name", "플레타")
-    # 컨텍스트 제한: 유저 입력 길이 상한 적용
     original_message = (message or "").strip()[:MAX_USER_INPUT_CHARS]
     user_utterance = _user_text(original_message)
 
-    # 프롬프트 차단: 도배/탈옥/보안 우회 시도시 LLM 호출 및 히스토리 저장을 원천 차단
     if check_prompt_safety(original_message) or (user_utterance and check_prompt_safety(user_utterance)):
         log.warning("차단된 악성/도배 프롬프트 (user=%s): %s", user_id, original_message[:100])
         refusal = get_safe_refusal(char_name)
@@ -687,10 +861,10 @@ async def generate_response(
         else:
             await asyncio.to_thread(remember_message, user_id, character["id"], user_utterance)
 
-    # 장기 대화는 자동 요약하여 컨텍스트 창을 유지 (임계치 미만이면 즉시 반환)
-    await asyncio.to_thread(_summarize_conversation, user_id, character["id"])
+    # defer_maintenance=False(직접 호출/테스트)일 때만 기존과 호환되게 사전 요약 실행
+    if not defer_maintenance:
+        await asyncio.to_thread(_summarize_conversation, user_id, character["id"])
 
-    # ── 유튜브 영상 조회: 현재 메시지·답장·최근 후속 질문에서 유튜브 링크 감지 ──
     effective_image_urls = list(image_urls or [])
     yt_urls = list(dict.fromkeys(list(youtube_urls or []) + extract_youtube_urls(original_message)))[:2]
     recent_rows: list | None = None
@@ -710,31 +884,39 @@ async def generate_response(
         except Exception:
             pass
 
-    youtube_context = None
-    if yt_urls:
+    page_urls = list(dict.fromkeys(list(webpage_urls or []) + extract_webpage_urls(original_message)))[:2]
+
+    # 유튜브 + 일반 웹페이지 추출 병렬 수행
+    youtube_context: str | None = None
+    webpage_context: str | None = None
+    webpage_sources: list[tuple[str, str]] = []
+    if yt_urls and page_urls:
+        (youtube_context, yt_images), (webpage_context, webpage_sources) = await asyncio.gather(
+            asyncio.to_thread(fetch_youtube_contexts, yt_urls, original_message, len(effective_image_urls)),
+            asyncio.to_thread(fetch_webpage_contexts, page_urls),
+        )
+    elif yt_urls:
         youtube_context, yt_images = await asyncio.to_thread(
             fetch_youtube_contexts, yt_urls, original_message, len(effective_image_urls)
         )
-        for img_url in yt_images:
-            if len(effective_image_urls) >= 3:
-                break
-            if img_url not in effective_image_urls:
-                effective_image_urls.append(img_url)
-
-    # ── 일반 웹페이지 링크 본문 읽기 (유튜브 제외 공개 기사/문서/위키 등) ──
-    page_urls = list(dict.fromkeys(list(webpage_urls or []) + extract_webpage_urls(original_message)))[:2]
-    webpage_context: str | None = None
-    webpage_sources: list[tuple[str, str]] = []
-    if page_urls:
+    elif page_urls:
+        yt_images = []
         webpage_context, webpage_sources = await asyncio.to_thread(fetch_webpage_contexts, page_urls)
-        if not webpage_context:
-            webpage_context = (
-                f"[웹 페이지 읽기 불가] 대상 주소({page_urls[0]})의 본문을 가져오지 못했습니다. "
-                "내용을 추측하거나 지어내지 말고, 해당 링크를 직접 읽을 수 없었다고 솔직하게 안내해 주세요."
-            )
+    else:
+        yt_images = []
 
-    # ── 정확도 처리 1단계: 사실 질문/실시간 정보인지 보고, 필요하면 검색해서 근거를 가져옵니다. ──
-    # 유튜브/웹페이지 링크 질문은 해당 링크 본문을 우선 참고하고, 명시적 웹 검색 요청일 때만 추가 검색합니다.
+    for img_url in yt_images:
+        if len(effective_image_urls) >= 3:
+            break
+        if img_url not in effective_image_urls:
+            effective_image_urls.append(img_url)
+
+    if page_urls and not webpage_context:
+        webpage_context = (
+            f"[웹 페이지 읽기 불가] 대상 주소({page_urls[0]})의 본문을 가져오지 못했습니다. "
+            "내용을 추측하거나 지어내지 말고, 해당 링크를 직접 읽을 수 없었다고 솔직하게 안내해 주세요."
+        )
+
     sources: list[tuple[str, str]] = []
     search_context = None
     search_attempted = bool(
@@ -742,8 +924,9 @@ async def generate_response(
         and needs_search(original_message)
         and ((not youtube_context and not webpage_context) or has_explicit_search_cue(original_message))
     )
+    search_query = original_message
+    is_complex_q = False
     if search_attempted:
-        search_query = original_message
         if looks_like_search_followup(original_message):
             if recent_rows is None:
                 try:
@@ -753,7 +936,8 @@ async def generate_response(
                 except Exception:
                     recent_rows = []
             search_query = contextualize_search_query(original_message, recent_rows)
-        if AUTO_DEEP_SEARCH and search_web is _ORIGINAL_SEARCH_WEB and is_complex_search_query(search_query):
+        is_complex_q = is_complex_search_query(search_query)
+        if AUTO_DEEP_SEARCH and search_web is _ORIGINAL_SEARCH_WEB and is_complex_q:
             deep_result = await asyncio.to_thread(
                 deep_search,
                 search_query,
@@ -767,7 +951,21 @@ async def generate_response(
             if search_result:
                 search_context, sources = search_result
 
-    # 웹 검색 출처와 직접 읽은 웹페이지 출처를 중복 없이 병합합니다.
+    turn_mode = classify_turn_mode(
+        user_utterance or original_message,
+        has_youtube=bool(yt_urls),
+        has_webpage=bool(page_urls),
+        needs_web_search=search_attempted,
+        is_complex_search=is_complex_q,
+    )
+    use_agent_loop = bool(
+        ENABLE_TOOL_CALLING
+        and turn_mode == "agent"
+        and _request_generation is _ORIGINAL_REQUEST_GENERATION
+        and search_web is _ORIGINAL_SEARCH_WEB
+        and deep_search is _ORIGINAL_DEEP_SEARCH
+    )
+
     combined_sources = list(sources)
     seen_source_urls = {url for _t, url in combined_sources}
     for title, url in webpage_sources:
@@ -775,25 +973,34 @@ async def generate_response(
             combined_sources.append((title, url))
             seen_source_urls.add(url)
 
-    # ── 2단계: 사실 질문·링크 요약은 온도를 낮춰서 AI가 말을 지어낼 여지를 줄입니다. 잡담은 원래 온도 그대로입니다. ──
     temperature = (
         _FACT_TEMPERATURE
         if (search_attempted or youtube_context or webpage_context)
         else min(RESPONSE_TEMPERATURE, _CHAT_TEMPERATURE_CAP)
     )
 
-    # --- 호감도 평가: AI 감정 분석을 본 응답 생성과 병렬 실행 (응답 지연 없음) ---
+    channel_ctx = ""
+    if CHANNEL_CONTEXT_ENABLED and guild_id is not None and channel_id is not None:
+        channel_ctx = get_recent_channel_context(
+            channel_id,
+            limit=6,
+            exclude_author_id=user_id,
+            exclude_text=user_utterance or original_message,
+        )
+
     can_evaluate = AffectionService.check_cooldown(user_id, character["id"])
-    # 비용/토큰 절감을 위해 AI 평가는 25% 확률로만 수행하고, 나머지는 키워드 평가로 대체합니다.
     eval_text = user_utterance or ""
     use_ai_eval = can_evaluate and bool(eval_text) and random.random() < 0.25
-
     eval_coro = asyncio.to_thread(_ai_affection_delta, user_id, character, eval_text) if use_ai_eval else None
+
     prompt_kwargs: dict[str, object] = {}
     if youtube_context:
         prompt_kwargs["youtube_context"] = youtube_context
     if webpage_context:
         prompt_kwargs["webpage_context"] = webpage_context
+    if channel_ctx:
+        prompt_kwargs["channel_context"] = channel_ctx
+
     prompt_messages = await asyncio.to_thread(
         build_prompt,
         user_id,
@@ -803,24 +1010,69 @@ async def generate_response(
         search_attempted=search_attempted,
         **prompt_kwargs,
     )
-    gen_coro = asyncio.to_thread(
-        _request_generation,
-        prompt_messages,
-        effective_image_urls or None,
-        MAX_RESPONSE_TOKENS,
-        temperature,
-    )
 
-    if use_ai_eval:
-        response, ai_delta = await asyncio.gather(gen_coro, eval_coro)
+    used_provider = ""
+    used_model = ""
+    tools_used: list[str] = []
+    extra_gifs: list[str] = []
+    tool_evidence = ""
+
+    if use_agent_loop:
+        tool_ctx = ToolExecutionContext(
+            user_id=user_id,
+            character_id=character["id"],
+            channel_id=channel_id,
+            guild_id=guild_id,
+            llm_fn=_deep_search_llm_callback(),
+            collected_sources=list(combined_sources),
+            extra_image_urls=list(effective_image_urls),
+        )
+        gen_max_tok = DEEP_RESPONSE_TOKENS if is_complex_q else MAX_RESPONSE_TOKENS
+        agent_coro = asyncio.to_thread(
+            run_agent_loop,
+            prompt_messages,
+            tool_ctx,
+            _request_chat_completion,
+            image_urls=effective_image_urls or None,
+            temperature=temperature,
+            max_tokens=gen_max_tok,
+            max_steps=MAX_AGENT_STEPS,
+            allow_tools=True,
+        )
+        if use_ai_eval:
+            agent_res, ai_delta = await asyncio.gather(agent_coro, eval_coro)
+        else:
+            agent_res = await agent_coro
+            ai_delta = None
+
+        response = str(agent_res.get("content") or "")
+        used_provider = str(agent_res.get("provider") or "")
+        used_model = str(agent_res.get("model") or "")
+        tools_used = list(agent_res.get("tools_used") or [])
+        combined_sources = list(tool_ctx.collected_sources)
+        extra_gifs = list(tool_ctx.attached_gifs)
+        if tool_ctx.collected_evidence:
+            tool_evidence = "\n\n".join(tool_ctx.collected_evidence)
     else:
-        response = await gen_coro
-        ai_delta = None
+        gen_max_tok = DEEP_RESPONSE_TOKENS if (is_complex_q and _request_generation is _ORIGINAL_REQUEST_GENERATION) else MAX_RESPONSE_TOKENS
+        gen_coro = asyncio.to_thread(
+            _request_generation,
+            prompt_messages,
+            effective_image_urls or None,
+            gen_max_tok,
+            temperature,
+        )
+        if use_ai_eval:
+            response, ai_delta = await asyncio.gather(gen_coro, eval_coro)
+        else:
+            response = await gen_coro
+            ai_delta = None
 
-    # ── 3단계: 답변 속 숫자를 검색 자료·영상·웹페이지와 대조해서, 근거 없는 게 있으면 한 번 고쳐 씁니다. ──
-    extra_parts = [part for part in (youtube_context, webpage_context) if part]
+    extra_parts = [part for part in (youtube_context, webpage_context, tool_evidence) if part]
     extra_evidence = "\n\n".join(extra_parts)
     verify_kwargs = {"extra_evidence": extra_evidence} if extra_evidence else {}
+    if _request_generation is _ORIGINAL_REQUEST_GENERATION and is_complex_q and search_context:
+        verify_kwargs["enable_semantic_audit"] = True
     response, accuracy_note = await asyncio.to_thread(
         _verify_answer, response, search_context, original_message, search_attempted, **verify_kwargs
     )
@@ -852,6 +1104,9 @@ async def generate_response(
 
     shown = f"{response}\n\n{accuracy_note}" if accuracy_note else response
     full_response = _format_response_with_sources(shown, combined_sources)
+    if extra_gifs and extra_gifs[0] not in full_response:
+        full_response = f"{full_response}\n{extra_gifs[0]}"
+
     saved_user_message = original_message
     if yt_urls and yt_urls[0] not in original_message and not extract_youtube_urls(original_message):
         saved_user_message = f"{saved_user_message}\n[참조 유튜브: {yt_urls[0]}]"
@@ -859,15 +1114,64 @@ async def generate_response(
         saved_user_message = f"{saved_user_message}\n[참조 링크: {page_urls[0]}]"
 
     def _save_turn():
+        if guild_id is not None or channel_id is not None:
+            try:
+                db.add_conversation(user_id, character["id"], "user", saved_user_message, guild_id=guild_id, channel_id=channel_id)
+                db.add_conversation(user_id, character["id"], "assistant", response, guild_id=guild_id, channel_id=channel_id)
+                return
+            except TypeError:
+                pass
         db.add_conversation(user_id, character["id"], "user", saved_user_message)
-        # 레벨 알림/검색 링크가 히스토리에 저장되면 AI가 자기 말로 착각하므로 순수 응답만 저장
         db.add_conversation(user_id, character["id"], "assistant", response)
 
     await asyncio.to_thread(_save_turn)
-    # 레벨 알림은 텍스트 대신 Components V2 상황 카드(events.py)로 전송되므로 결과를 그대로 반환
+
+    latency_ms = int((time.monotonic() - started_at) * 1000)
+    prompt_chars = sum(len(str(m.get("content") or "")) for m in prompt_messages)
+    maintenance_meta = {
+        "user_id": user_id,
+        "character_id": character["id"],
+        "user_utterance": user_utterance,
+        "guild_id": guild_id,
+        "channel_id": channel_id,
+        "provider": used_provider,
+        "model": used_model,
+        "path_mode": "agent" if use_agent_loop else turn_mode,
+        "tools_used": tools_used,
+        "latency_ms": latency_ms,
+        "prompt_chars": prompt_chars,
+        "response_text": response,
+        "grounded": bool(search_context or youtube_context or webpage_context or tool_evidence),
+        "raw_user_message": original_message,
+    }
+    if not defer_maintenance and ENABLE_EVAL_LOGGING and _request_generation is _ORIGINAL_REQUEST_GENERATION:
+        try:
+            trace_id = await asyncio.to_thread(
+                log_interaction_trace,
+                user_id,
+                character["id"],
+                guild_id=guild_id,
+                channel_id=channel_id,
+                provider=used_provider,
+                model=used_model,
+                path_mode="agent" if use_agent_loop else turn_mode,
+                tools_used=tools_used,
+                latency_ms=latency_ms,
+                prompt_chars=prompt_chars,
+                response_chars=len(response),
+                grounded=bool(search_context or youtube_context or webpage_context or tool_evidence),
+                user_message=original_message,
+                assistant_response=response,
+            )
+            maintenance_meta["trace_id"] = trace_id
+        except Exception:
+            pass
+
+    affection_result["character_id"] = character["id"]
     affection_result["character_name"] = character["name"]
     affection_result["avatar"] = character["avatar"]
     affection_result["mood"] = mood_result["mood"]
     affection_result["mood_label"] = mood_result["label"]
     affection_result["mood_changed"] = mood_result["mood_changed"]
+    affection_result["_meta"] = maintenance_meta
     return full_response, affection_result

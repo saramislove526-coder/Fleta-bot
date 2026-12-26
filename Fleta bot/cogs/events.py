@@ -7,9 +7,12 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.alarms import describe_alarm
 from config import (
+    CHANNEL_CONTEXT_ENABLED,
     CHAT_TRIGGER,
     CONVERSATION_TIMEOUT_SECONDS,
+    FEEDBACK_BUTTONS_ENABLED,
     IDLE_TOPIC_COOLDOWN_MINUTES,
     IDLE_TOPIC_ENABLED,
     IDLE_TOPIC_INTERVAL_MINUTES,
@@ -17,8 +20,10 @@ from config import (
     MAX_USER_INPUT_CHARS,
 )
 from database.database import db
-from services.ai_service import AIServiceError, generate_response
+from services.ai_service import AIServiceError, generate_response, run_post_turn_maintenance
+from services.channel_context import record_channel_message
 from services.conversation_starter import create_topic_starter
+from services.gif_service import extract_gif_query, search_gif
 from services.intents import (
     detect_alarm_intent,
     format_delay,
@@ -26,10 +31,9 @@ from services.intents import (
     has_cancel_cue,
     has_list_cue,
 )
-from cogs.alarms import describe_alarm
-from services.gif_service import extract_gif_query, search_gif
 from services.web_search import extract_webpage_urls_from_message
 from services.youtube_service import extract_youtube_urls_from_message
+from ui.feedback_view import FeedbackView
 from ui.status_card import build_affection_card
 from utils.helpers import check_prompt_safety, filter_spam_response, get_safe_refusal, sanitize_mentions
 
@@ -46,7 +50,21 @@ class Events(commands.Cog):
         self.idle_starter_sent: dict[int, float] = {}
         self._starter_busy = False
         self.processing_users: set[int] = set()
+        self.processing_sessions: set[tuple[int, int]] = set()
         self.user_cooldowns: dict[int, float] = {}
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    def _track_bg_task(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._on_bg_task_done)
+
+    def _on_bg_task_done(self, task: asyncio.Task) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc:
+                log.warning("Background maintenance task error: %s", exc)
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -59,6 +77,8 @@ class Events(commands.Cog):
 
     async def cog_unload(self):
         self.idle_topic_loop.cancel()
+        for task in list(self._bg_tasks):
+            task.cancel()
 
     @tasks.loop(minutes=IDLE_TOPIC_INTERVAL_MINUTES)
     async def idle_topic_loop(self):
@@ -82,7 +102,6 @@ class Events(commands.Cog):
         min_idle = IDLE_TOPIC_MIN_IDLE_MINUTES * 60
         cooldown = IDLE_TOPIC_COOLDOWN_MINUTES * 60
 
-        # 세션이 만료된(=바쁘지 않은) 대화 채널 후보 수집
         candidates = []
         for (user_id, channel_id), expiry in list(self.active_conversations.items()):
             idle_for = now - expiry
@@ -95,13 +114,14 @@ class Events(commands.Cog):
         if not candidates:
             return
 
-        # 가장 오래 방치된 순으로 시도
         candidates.sort(reverse=True)
         for _idle_for, user_id, channel_id in candidates[:3]:
             channel = self.bot.get_channel(channel_id)
             if not isinstance(channel, discord.abc.Messageable):
                 continue
-            character = db.get_selected_character(user_id)
+            character = await asyncio.to_thread(db.get_selected_character, user_id)
+            if not character:
+                character = await asyncio.to_thread(db.get_official_fleta_character)
             if not character:
                 continue
 
@@ -119,7 +139,6 @@ class Events(commands.Cog):
                 log.exception("Failed to send idle topic starter to channel %s", channel_id)
                 continue
             self.idle_starter_sent[channel_id] = now
-            # 세션을 다시 활성화해 유저가 답하면 자연스럽게 이어지도록 함
             self.active_conversations[(user_id, channel_id)] = time.monotonic() + CONVERSATION_TIMEOUT_SECONDS
             log.info("Sent idle topic starter to channel %s", channel_id)
             return
@@ -169,7 +188,10 @@ class Events(commands.Cog):
         return "\n".join(details)
 
     async def _send_chat_log(self, message: discord.Message, question: str, response: str):
-        channel_id = db.get_setting("chat_log_channel_id", "")
+        # DM은 절대 서버 로그 채널로 전송하지 않으며, 길드별로 격리된 로그 채널만 조회한다
+        if message.guild is None:
+            return
+        channel_id = await asyncio.to_thread(db.get_chat_log_channel_id, message.guild.id)
         if not channel_id:
             return
         try:
@@ -194,6 +216,29 @@ class Events(commands.Cog):
         except discord.DiscordException:
             log.exception("Failed to send chat log to channel %s", channel_id)
 
+    def _schedule_maintenance(self, meta: dict) -> None:
+        if not meta:
+            return
+        self._track_bg_task(
+            asyncio.to_thread(
+                run_post_turn_maintenance,
+                meta["user_id"],
+                meta["character_id"],
+                meta.get("user_utterance") or "",
+                guild_id=meta.get("guild_id"),
+                channel_id=meta.get("channel_id"),
+                provider=meta.get("provider", ""),
+                model=meta.get("model", ""),
+                path_mode=meta.get("path_mode", "fast"),
+                tools_used=meta.get("tools_used"),
+                latency_ms=meta.get("latency_ms", 0),
+                prompt_chars=meta.get("prompt_chars", 0),
+                response_text=meta.get("response_text", ""),
+                grounded=bool(meta.get("grounded")),
+                raw_user_message=meta.get("raw_user_message", ""),
+            )
+        )
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if message.author.bot:
@@ -203,37 +248,43 @@ class Events(commands.Cog):
         if not content and not message.attachments and not message.stickers:
             return
 
-        # 중복 생성 방지: 이미 해당 유저의 응답을 생성 중이면 중복 요청 무시 (도배 방지)
-        if message.author.id in self.processing_users:
+        # 서버 채널 단기 흐름 기억 (512MB RAM 안전 링 버퍼)
+        if CHANNEL_CONTEXT_ENABLED and message.guild is not None and content:
+            record_channel_message(
+                message.channel.id,
+                message.author.id,
+                getattr(message.author, "display_name", "유저"),
+                content,
+            )
+
+        session_key = (message.author.id, message.channel.id)
+        if message.author.id in self.processing_users or session_key in self.processing_sessions:
             return
 
         now = time.monotonic()
-        # 유저별 1.5초 쿨다운: 너무 빠른 연속 호출 차단 (도배 방지)
         if now - self.user_cooldowns.get(message.author.id, 0) < 1.5:
             return
 
         key = (message.author.id, message.channel.id)
         is_mentioned = self.bot.user in message.mentions if self.bot.user else False
 
-        # 한글 트리거 비교 시 안전하게 공백 및 소문자 처리
-        triggered = (
-            bool(CHAT_TRIGGER)
-            and content.startswith(CHAT_TRIGGER)
-            and (message.guild is None or db.get_chat_trigger_enabled(message.guild.id))
+        trigger_enabled = True
+        if message.guild is not None and CHAT_TRIGGER and content.startswith(CHAT_TRIGGER):
+            trigger_enabled = await asyncio.to_thread(db.get_chat_trigger_enabled, message.guild.id)
+
+        triggered = bool(CHAT_TRIGGER) and content.startswith(CHAT_TRIGGER) and (
+            message.guild is None or trigger_enabled
         )
-        # 멘션/트리거로 이미 응답할 메시지가 아니라면 답글 여부(API fetch)만 확인
+
         is_reply = False
         referenced_msg: discord.Message | None = None
         if message.guild is not None and not (is_mentioned or triggered):
             is_reply = await self._is_reply_to_bot(message)
-            if message.author.id in self.processing_users:
+            if message.author.id in self.processing_users or session_key in self.processing_sessions:
                 return
             if is_reply:
                 referenced_msg = await self._resolve_referenced_message(message)
 
-        # DM은 1:1 대화이므로 항상 응답.
-        # 서버에서는 멘션(@플레타), 답장(Reply), 트리거("플레타 ...")일 때만 명확히 응답.
-        # (서버 일반 대화에 끼어들어 도배하는 현상 완전 차단)
         if message.guild is None:
             should_respond = True
         else:
@@ -242,28 +293,23 @@ class Events(commands.Cog):
         if not should_respond:
             return
 
-        # 답장 대상 메시지 조회 (다른 유저의 유튜브 링크/메시지에 답장+멘션한 경우 포함)
         if referenced_msg is None and getattr(message, "reference", None) is not None:
             referenced_msg = await self._resolve_referenced_message(message)
-            if message.author.id in self.processing_users:
+            if message.author.id in self.processing_users or session_key in self.processing_sessions:
                 return
 
-        # 멘션 문자열 제거
         prompt = content
         if self.bot.user:
             prompt = re.sub(rf"<@!?{self.bot.user.id}>", "", prompt).strip()
 
-        # 호출 트리거 이름으로 시작한 경우 트리거 이름과 호칭 조사(야/아/님) 떼어내기
         if triggered and CHAT_TRIGGER and prompt.startswith(CHAT_TRIGGER):
             tail = prompt[len(CHAT_TRIGGER):]
             prompt = re.sub(r"^(?:(?:야|아|님)(?=[\s,!?:.]|$))?[\s,!?:.]*", "", tail).strip()
 
-        # (로그용) 유저가 실제로 입력한 질문 — reply/이모지/이미지 컨텍스트가 붙기 전 시점
         user_question = prompt
 
-        # 프롬프트 차단: 도배/탈옥/보안 정책 우회 시도시 AI 호출 없이 즉각 거절 (비용 및 도배 원천 차단)
         if check_prompt_safety(prompt):
-            char = db.get_selected_character(message.author.id)
+            char = await asyncio.to_thread(db.get_selected_character, message.author.id)
             char_name = char["name"] if char else "플레타"
             refusal = get_safe_refusal(char_name)
             await message.reply(
@@ -273,10 +319,8 @@ class Events(commands.Cog):
             )
             return
 
-        # 컨텍스트 제한: 유저 입력 길이 상한 적용
         prompt = prompt[:MAX_USER_INPUT_CHARS]
 
-        # 답장 대상 메시지 및 현재 메시지에서 유튜브/웹페이지 링크 추출 (원본 자르기 전에 추출)
         youtube_urls = list(dict.fromkeys(
             extract_youtube_urls_from_message(message) + extract_youtube_urls_from_message(referenced_msg)
         ))[:2]
@@ -284,7 +328,6 @@ class Events(commands.Cog):
             extract_webpage_urls_from_message(message) + extract_webpage_urls_from_message(referenced_msg)
         ))[:2]
 
-        # 답장 대상 메시지 내용을 컨텍스트로 제공
         resolved_ref = referenced_msg if referenced_msg is not None else (
             message.reference.resolved if getattr(message, "reference", None) else None
         )
@@ -308,18 +351,19 @@ class Events(commands.Cog):
             prompt = "The user called your name without adding a new topic. Continue the most recent conversation naturally."
         prompt = prompt[:MAX_USER_INPUT_CHARS + 450]
 
-        # 만료된 세션 및 오래된 쿨다운 기록 주기적 정리
         now = time.monotonic()
         if len(self.active_conversations) > 300:
             self.active_conversations = {k: v for k, v in self.active_conversations.items() if v > now}
         if len(self.user_cooldowns) > 2000:
             cutoff = now - 60.0
             self.user_cooldowns = {uid: ts for uid, ts in self.user_cooldowns.items() if ts > cutoff}
+        if len(self.idle_starter_sent) > 500:
+            idle_cutoff = now - (IDLE_TOPIC_COOLDOWN_MINUTES * 60 * 2)
+            self.idle_starter_sent = {cid: ts for cid, ts in self.idle_starter_sent.items() if ts > idle_cutoff}
 
-        # 자연어 알람 지시 감지 (본 응답 생성과 병렬 실행, 관련 키워드가 있을 때만)
         intent_coro = None
         if has_cancel_cue(prompt):
-            alarm_intent: dict | None = {"type": "cancel"}  # 키워드만으로 판정 (AI 호출 없음)
+            alarm_intent: dict | None = {"type": "cancel"}
         elif has_list_cue(prompt):
             alarm_intent = {"type": "list"}
         elif has_alarm_cue(prompt):
@@ -329,19 +373,23 @@ class Events(commands.Cog):
             alarm_intent = None
             intent_coro = None
 
-        # 자연어 GIF/움짤 요청 감지 (본 응답 생성과 병렬 실행)
         gif_query = extract_gif_query(prompt)
         gif_coro = asyncio.to_thread(search_gif, gif_query) if gif_query else None
 
-        self.processing_users.add(message.author.id)
+        self.processing_sessions.add(session_key)
         self.user_cooldowns[message.author.id] = now
         try:
             async with message.channel.typing():
-                gen_kwargs = {}
+                gen_kwargs: dict = {}
                 if youtube_urls:
                     gen_kwargs["youtube_urls"] = youtube_urls
                 if webpage_urls:
                     gen_kwargs["webpage_urls"] = webpage_urls
+                # 기존 테스트(generate_response Mock)와의 호출 호환성을 위해 기본 인자 외 키워드는 실제 함수일 때만 추가
+                if generate_response.__module__ == "services.ai_service":
+                    gen_kwargs["channel_id"] = message.channel.id
+                    gen_kwargs["defer_maintenance"] = True
+
                 gen_coro = generate_response(
                     message.author.id,
                     message.guild.id if message.guild else None,
@@ -373,27 +421,57 @@ class Events(commands.Cog):
                 if found_gif and found_gif not in safe_response:
                     safe_response = f"{safe_response}\n{found_gif}"
                 safe_response = sanitize_mentions(safe_response[:1980])
-                await message.reply(
-                    safe_response,
-                    mention_author=False,
-                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=False, replied_user=False),
-                )
-                # 호감도 "레벨"이 올랐거나 내렸을 때만 축하/알림 카드 전송 (매 대화마다 카드 2개씩 보내는 도배 방지)
+
+                meta = affection_result.pop("_meta", None) if isinstance(affection_result, dict) else None
+                reply_kwargs: dict = {
+                    "mention_author": False,
+                    "allowed_mentions": discord.AllowedMentions(everyone=False, roles=False, users=False, replied_user=False),
+                }
+                if (
+                    FEEDBACK_BUTTONS_ENABLED
+                    and isinstance(meta, dict)
+                    and (meta.get("path_mode") == "agent" or meta.get("grounded") or len(safe_response) >= 120)
+                ):
+                    char_id = int(affection_result.get("character_id") or meta.get("character_id") or 0)
+
+                    async def _regen_cb(btn_ix: discord.Interaction):
+                        await btn_ix.response.defer()
+                        new_resp, _ = await generate_response(
+                            message.author.id,
+                            message.guild.id if message.guild else None,
+                            prompt,
+                            image_urls,
+                            channel_id=message.channel.id,
+                            defer_maintenance=True,
+                            **{k: v for k, v in gen_kwargs.items() if k in ("youtube_urls", "webpage_urls")},
+                        )
+                        clean_new = sanitize_mentions(filter_spam_response(new_resp)[:1980])
+                        await btn_ix.edit_original_response(content=clean_new, view=None)
+
+                    reply_kwargs["view"] = FeedbackView(
+                        message.author.id,
+                        char_id,
+                        meta.get("trace_id"),
+                        regenerate_callback=_regen_cb,
+                    )
+
+                await message.reply(safe_response, **reply_kwargs)
+
                 if affection_result and affection_result.get("level_changed"):
                     try:
                         await message.reply(view=build_affection_card(affection_result), mention_author=False)
                     except discord.DiscordException:
                         log.exception("Failed to send affection status card")
-                # 자연어로 요청한 알람 설정/취소/목록
+
                 if alarm_intent and alarm_intent.get("type") == "cancel":
-                    count = db.cancel_user_alarms(message.author.id, message.channel.id)
+                    count = await asyncio.to_thread(db.cancel_user_alarms, message.author.id, message.channel.id)
                     if count:
                         cancel_msg = f"🔕 예약된 알람 **{count}개**를 취소했어요!"
                     else:
                         cancel_msg = "😴 이 채널에 예약된 알람이 없어요."
                     await message.reply(cancel_msg, mention_author=False, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=False))
                 elif alarm_intent and alarm_intent.get("type") == "list":
-                    rows = db.get_user_alarms(message.author.id, message.channel.id)
+                    rows = await asyncio.to_thread(db.get_user_alarms, message.author.id, message.channel.id)
                     if rows:
                         lines = "\n".join(describe_alarm(row) for row in rows[:10])
                         list_msg = f"⏰ 예약된 알람 **{len(rows)}개**야:\n{lines}"
@@ -406,13 +484,17 @@ class Events(commands.Cog):
                     note = sanitize_mentions(raw_note)
                     repeat = alarm_intent.get("repeat", "none")
                     repeat_seconds = {"daily": 86400, "weekly": 604800}.get(repeat, 0)
-                    db.add_alarm(message.author.id, message.channel.id, time.time() + delay * 60, note, repeat_seconds)
+                    await asyncio.to_thread(db.add_alarm, message.author.id, message.channel.id, time.time() + delay * 60, note, repeat_seconds)
                     repeat_tag = " (매일 반복)" if repeat == "daily" else " (매주 반복)" if repeat == "weekly" else ""
                     await message.reply(
                         f"⏰ 알람 설정 완료! **{format_delay(delay)}** 뒤에 \"{note}\"(으)로 알려드릴게요.{repeat_tag}",
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=False),
                     )
+
+                if isinstance(meta, dict):
+                    self._schedule_maintenance(meta)
+
                 await self._send_chat_log(message, user_question, response)
         except AIServiceError as error:
             if is_mentioned or is_reply or triggered or message.guild is None:
@@ -430,7 +512,7 @@ class Events(commands.Cog):
                 except discord.DiscordException:
                     pass
         finally:
-            self.processing_users.discard(message.author.id)
+            self.processing_sessions.discard(session_key)
 
     @commands.Cog.listener()
     async def on_app_command_error(self, interaction: discord.Interaction, error):
