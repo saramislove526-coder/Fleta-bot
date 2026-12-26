@@ -18,6 +18,9 @@ from config import (
     AUTO_WEB_SEARCH,
     CHANNEL_CONTEXT_ENABLED,
     CHAT_TEMPERATURE_CAP,
+    CLOUDFLARE_ACCOUNT_ID,
+    CLOUDFLARE_API_URL,
+    CLOUDFLARE_MODELS,
     DEEP_RESPONSE_TOKENS,
     ENABLE_BACKGROUND_FACT_EXTRACTION,
     ENABLE_EVAL_LOGGING,
@@ -83,9 +86,9 @@ log = logging.getLogger(__name__)
 # 역할별 모델 계층화, 무료 우선 폴백, Dual-Path(Fast vs ReAct Agent), 사후 백그라운드 학습을 조율합니다.
 # ──────────────────────────────────────────────
 
-_PROVIDER_POOL = ["gemini", "groq", "upstage", "nvidia", "openrouter", "huggingface", "ollama", "openai"]
-_TOOL_PREFERRED_POOL = ["gemini", "groq", "upstage", "openrouter", "nvidia", "huggingface", "ollama", "openai"]
-_BACKGROUND_PREFERRED_POOL = ["gemini", "openrouter", "nvidia", "upstage", "groq", "huggingface", "ollama", "openai"]
+_PROVIDER_POOL = ["gemini", "groq", "upstage", "nvidia", "openrouter", "cloudflare", "huggingface", "ollama", "openai"]
+_TOOL_PREFERRED_POOL = ["gemini", "groq", "upstage", "openrouter", "nvidia", "cloudflare", "huggingface", "ollama", "openai"]
+_BACKGROUND_PREFERRED_POOL = ["gemini", "openrouter", "nvidia", "cloudflare", "upstage", "groq", "huggingface", "ollama", "openai"]
 
 _PROVIDER_ENV = {
     "gemini": "GEMINI_API_KEY",
@@ -93,6 +96,7 @@ _PROVIDER_ENV = {
     "openai": "OPENAI_API_KEY",
     "nvidia": "NVIDIA_API_KEY",
     "groq": "GROQ_API_KEY",
+    "cloudflare": "CLOUDFLARE_API_TOKEN",
     "huggingface": "HF_TOKEN",
     "openrouter": "OPENROUTER_API_KEY",
     "ollama": "OLLAMA_HOST",
@@ -104,6 +108,7 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
     "openai": OPENAI_MODELS,
     "nvidia": NVIDIA_MODELS,
     "groq": GROQ_MODELS,
+    "cloudflare": CLOUDFLARE_MODELS,
     "huggingface": HUGGINGFACE_MODELS,
     "openrouter": OPENROUTER_MODELS,
     "ollama": OLLAMA_MODELS,
@@ -197,6 +202,9 @@ def _provider_keys(provider: str) -> list[str]:
 def _is_provider_configured(provider: str) -> bool:
     if provider == "ollama":
         return bool(os.getenv(_PROVIDER_ENV.get(provider, "")))
+    if provider == "cloudflare":
+        account_id = (os.getenv("CLOUDFLARE_ACCOUNT_ID") or CLOUDFLARE_ACCOUNT_ID or "").strip()
+        return bool(account_id and _provider_keys(provider))
     return bool(_provider_keys(provider))
 
 
@@ -230,6 +238,50 @@ def _is_rate_limit_error(status_code: int, response_text: str) -> bool:
         return True
     text_lower = response_text.lower()
     return any(kw in text_lower for kw in ["rate limit", "quota", "too many requests", "tokens_per_minute", "exceeded"])
+
+
+def _normalize_gemini_reasoning_effort(model: str, effort: str | None) -> str | None:
+    if not effort:
+        return None
+    eff = str(effort).strip().lower()
+    if not eff:
+        return None
+    m = (model or "").strip().lower()
+    # Gemini 2.5 계열만 "none"을 지원하며 Gemini 3·4 계열은 "none" 전송 시 400 오류를 반환함
+    if "gemini-2.5" in m or "gemini-2.0" in m:
+        return eff
+    if eff == "none":
+        if m.startswith("gemini-helium") or m.startswith("gemini-3"):
+            return "minimal"
+        return "low"
+    if eff == "minimal" and not (m.startswith("gemini-helium") or m.startswith("gemini-3")):
+        return "low"
+    return eff
+
+
+def _supports_vision_model(provider: str, selected_model: str) -> bool:
+    m = (selected_model or "").strip().lower()
+    if provider == "gemini":
+        return True
+    if provider == "huggingface":
+        return True
+    if provider == "nvidia":
+        return any(k in m for k in ("vision", "-vl", "vl-", "qwen4", "qwen3.5", "gemma-4", "gemma4"))
+    if provider == "openrouter":
+        return m in ("openrouter/free", "openrouter/auto") or any(
+            k in m
+            for k in (
+                "vision", "-vl", "vl-", "gemma-4", "gemma-3", "gemini",
+                "qwen4", "qwen3.5", "qwen3.8", "4o", "claude", "gpt-5", "gpt-6",
+            )
+        )
+    if provider == "cloudflare":
+        return any(k in m for k in ("vision", "-vl", "vl-", "gemma-4", "gemma4", "qwen3.8", "qwen3.5", "qwen4"))
+    if provider == "openai":
+        return any(k in m for k in ("4o", "vision", "gpt-4.1", "gpt-5", "gpt-6"))
+    if provider == "ollama":
+        return any(k in m for k in ("vision", "llava", "-vl", "vl-", "gemma4", "gemma-4", "gemma3", "gemma-3", "qwen3.5", "qwen3.8", "qwen4"))
+    return False
 
 
 def clean_chinese_text(text: str) -> str:
@@ -277,6 +329,17 @@ def _single_api_call_raw(
         api_url = GROQ_API_URL
         models = GROQ_MODELS
         token_name = "GROQ_API_KEY"
+    elif provider == "cloudflare":
+        account_id = (os.getenv("CLOUDFLARE_ACCOUNT_ID") or CLOUDFLARE_ACCOUNT_ID or "").strip()
+        if not account_id:
+            raise AIConfigError("CLOUDFLARE_ACCOUNT_ID가 설정되어 있지 않습니다.", provider_wide=True)
+        api_url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
+            if account_id != CLOUDFLARE_ACCOUNT_ID or not CLOUDFLARE_API_URL
+            else CLOUDFLARE_API_URL
+        )
+        models = CLOUDFLARE_MODELS
+        token_name = "CLOUDFLARE_API_TOKEN"
     elif provider == "huggingface":
         api_url = HUGGINGFACE_API_URL
         models = HUGGINGFACE_MODELS
@@ -305,21 +368,16 @@ def _single_api_call_raw(
     if not selected_model:
         raise AIConfigError(f"{provider}에 사용할 모델이 설정되어 있지 않습니다.")
 
-    if provider == "ollama" and image_urls:
-        raise AIServiceError("ollama는 이미지 입력을 지원하지 않아 다른 프로바이더로 넘깁니다.")
-
     image_urls = image_urls or []
+    vision_supported = _supports_vision_model(provider, selected_model)
+    if provider == "ollama" and image_urls and not vision_supported:
+        raise AIServiceError("ollama 텍스트 전용 모델은 이미지 입력을 지원하지 않아 다른 프로바이더로 넘깁니다.")
+
     if image_urls and messages and messages[-1].get("role") == "user":
         text_content = messages[-1]["content"]
         if isinstance(text_content, list):
             text_content = next((item.get("text", "") for item in text_content if item.get("type") == "text"), "")
 
-        vision_supported = (
-            (provider == "nvidia" and "vision" in selected_model.lower())
-            or (provider == "huggingface" and bool(image_urls))
-            or (provider == "openai" and any(k in selected_model.lower() for k in ("4o", "vision")))
-            or (provider == "gemini")
-        )
         if vision_supported:
             content_list: list[dict[str, Any]] = [{"type": "text", "text": text_content}]
             for u in image_urls[:3]:
@@ -335,8 +393,10 @@ def _single_api_call_raw(
         "temperature": temperature,
         "top_p": 0.95,
     }
-    if provider == "gemini" and reasoning_effort:
-        payload["reasoning_effort"] = reasoning_effort
+    if provider == "gemini":
+        normalized_effort = _normalize_gemini_reasoning_effort(selected_model, reasoning_effort)
+        if normalized_effort:
+            payload["reasoning_effort"] = normalized_effort
 
     if tools:
         payload["tools"] = tools
@@ -354,6 +414,11 @@ def _single_api_call_raw(
 
     try:
         response = _send(payload)
+        if not response.is_success and response.status_code == 400 and "reasoning_effort" in payload and any(
+            kw in response.text.lower() for kw in ("reasoning_effort", "thinking", "minimal", "none")
+        ):
+            payload.pop("reasoning_effort", None)
+            response = _send(payload)
         # 일부 무료 모델이 native tools 파라미터를 거부할 경우 도구 없이 재시도할 수 있도록 깔끔히 폴백
         if not response.is_success and tools and response.status_code == 400 and any(
             kw in response.text.lower() for kw in ("tool", "function", "unsupported", "schema")
@@ -377,7 +442,14 @@ def _single_api_call_raw(
             )
             quota_exhausted = any(
                 kw in lower_txt
-                for kw in ("exceeded your current quota", "insufficient_quota", "billing", "credit balance")
+                for kw in (
+                    "exceeded your current quota",
+                    "insufficient_quota",
+                    "billing",
+                    "credit balance",
+                    "10,000 neurons",
+                    "daily free allocation",
+                )
             )
             raise AIRateLimitError(
                 f"{provider} 한도/토큰 초과 ({response.status_code}): {response.text[:100]}",
@@ -543,7 +615,7 @@ def _request_chat_completion(
     configured = [p for p in _PROVIDER_POOL if _is_provider_configured(p)]
     if not configured:
         raise AIServiceError(
-            "사용 가능한 AI 프로바이더가 없습니다. .env에 GEMINI_API_KEY/GROQ_API_KEY/UPSTAGE_API_KEY/NVIDIA_API_KEY/OPENROUTER_API_KEY/HF_TOKEN/OPENAI_API_KEY 중 하나 또는 OLLAMA_HOST(원격 Ollama 서버)를 설정해 주세요."
+            "사용 가능한 AI 프로바이더가 없습니다. .env에 GEMINI_API_KEY/GROQ_API_KEY/UPSTAGE_API_KEY/NVIDIA_API_KEY/OPENROUTER_API_KEY/CLOUDFLARE_API_TOKEN(+CLOUDFLARE_ACCOUNT_ID)/HF_TOKEN/OPENAI_API_KEY 중 하나 또는 OLLAMA_HOST(원격 Ollama 서버)를 설정해 주세요."
         )
 
     def _model_key(p: str, m: str) -> str:
@@ -642,7 +714,8 @@ def _request_chat_completion(
                     )
 
                 raw_text = str(raw_res.get("content") or "")
-                cleaned = re.sub(r"<think>.*?</think>\s*", "", raw_text, flags=re.DOTALL).strip()
+                cleaned = re.sub(r"<think>.*?</think>\s*", "", raw_text, flags=re.DOTALL)
+                cleaned = re.sub(r"<\|channel>thought.*?<channel\|>\s*", "", cleaned, flags=re.DOTALL).strip()
                 cleaned = clean_chinese_text(cleaned)
                 cleaned = sanitize_mentions(cleaned)
                 tool_calls = raw_res.get("tool_calls") or []

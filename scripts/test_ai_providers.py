@@ -15,10 +15,21 @@ load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
 
-from config import GEMINI_MODEL, HUGGINGFACE_MODEL, HUGGINGFACE_VISION_MODEL, NVIDIA_MODEL, GROQ_MODEL, OPENAI_MODEL, OLLAMA_MODEL
+from config import (
+    CLOUDFLARE_MODEL,
+    GEMINI_MODEL,
+    GROQ_MODEL,
+    HUGGINGFACE_MODEL,
+    HUGGINGFACE_VISION_MODEL,
+    NVIDIA_MODEL,
+    OLLAMA_MODEL,
+    OPENAI_MODEL,
+    OPENROUTER_MODEL,
+)
 from services import ai_service
 
 print(f"models -> GEMINI: {GEMINI_MODEL}")
+print(f"models -> OPENROUTER: {OPENROUTER_MODEL} / CLOUDFLARE: {CLOUDFLARE_MODEL}")
 print(f"models -> HF: {HUGGINGFACE_MODEL} / vision: {HUGGINGFACE_VISION_MODEL}")
 print(f"models -> NV: {NVIDIA_MODEL} / GROQ: {GROQ_MODEL} / OPENAI: {OPENAI_MODEL}")
 print(f"models -> OLLAMA: {OLLAMA_MODEL} (host set: {bool(os.getenv('OLLAMA_HOST'))})")

@@ -220,7 +220,7 @@ class CogAndUITests(unittest.IsolatedAsyncioTestCase):
 
 class AIOptimizationAndPromptTests(unittest.TestCase):
     def test_free_providers_precede_openai_in_pool(self):
-        for free_provider in ("groq", "nvidia", "gemini", "openrouter", "huggingface", "ollama"):
+        for free_provider in ("groq", "nvidia", "gemini", "openrouter", "cloudflare", "huggingface", "ollama"):
             self.assertLess(
                 ai_service._PROVIDER_POOL.index(free_provider),
                 ai_service._PROVIDER_POOL.index("openai"),

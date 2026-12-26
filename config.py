@@ -11,7 +11,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DATABASE_PATH = BASE_DIR / "database" / "bot.db"  # 대화 기록·호감도가 저장되는 DB 파일 위치입니다.
 COMMAND_PREFIX = os.getenv("COMMAND_PREFIX", "!")
 
-# 제일 먼저 써 볼 AI 프로바이더입니다. gemini / groq / upstage / nvidia / openrouter / huggingface / ollama / openai 중에 고르면 됩니다.
+# 제일 먼저 써 볼 AI 프로바이더입니다. gemini / groq / upstage / nvidia / openrouter / cloudflare / huggingface / ollama / openai 중에 고르면 됩니다.
 # (gemini 무료 티어는 분당 토큰 한도가 넉넉하고, 미설정 시 설정된 다른 무료 프로바이더로 자동 전환됩니다.)
 AI_PROVIDER = os.getenv("AI_PROVIDER", "gemini").lower()
 
@@ -24,7 +24,7 @@ def _model_list(value: str) -> list[str]:
 # ──────────────────────────────────────────────
 # 프로바이더별 모델 설정입니다.
 # - API 키 환경 변수 이름: UPSTAGE_API_KEY, NVIDIA_API_KEY, GROQ_API_KEY, OPENAI_API_KEY,
-#   HF_TOKEN, GEMINI_API_KEY, OPENROUTER_API_KEY 입니다. 키가 있는 프로바이더만 사용됩니다.
+#   HF_TOKEN, GEMINI_API_KEY, OPENROUTER_API_KEY, CLOUDFLARE_API_TOKEN(+CLOUDFLARE_ACCOUNT_ID) 입니다. 키가 있는 프로바이더만 사용됩니다.
 # - 같은 프로바이더 키가 여러 개면 GROQ_API_KEY=키1,키2 처럼 쉼표로 넣거나
 #   GROQ_API_KEY2 변수를 따로 만들면 됩니다. 1번 키가 한도에 걸리면 2번 키로 넘어갑니다.
 # - 모델도 XXX_MODEL=모델1,모델2 처럼 쉼표로 여러 개 넣을 수 있고, 앞에 적은 모델부터 씁니다.
@@ -35,13 +35,13 @@ UPSTAGE_MODEL = os.getenv("UPSTAGE_MODEL", "solar-pro,solar-mini")
 UPSTAGE_MODELS = _model_list(UPSTAGE_MODEL)
 UPSTAGE_API_URL = "https://api.upstage.ai/v1/chat/completions"
 
-# NVIDIA Llama 모델입니다. (이름에 vision이 들어간 모델은 이미지도 읽습니다.)
-NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "meta/llama-3.2-11b-vision-instruct,meta/llama-3.2-90b-vision-instruct")
+# NVIDIA NIM 모델입니다. (비전·1M 컨텍스트 지원; 개발/프로토타이핑 무료 티어 최대 40 RPM)
+NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "qwen/qwen4-35b-a3b,nvidia/nemotron-3.5-super-vl-120b-a12b")
 NVIDIA_MODELS = _model_list(NVIDIA_MODEL)
 NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
-# Groq입니다. 무료 한도가 넉넉하고 응답이 빨라서 기본/예비용으로 좋습니다.
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b")
+# Groq입니다. 무료 티어 잔존 3종을 모두 등록해 모델별 한도(각 10 RPM / 100 RPD / 8,000 TPM)를 분산 사용합니다.
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b")
 GROQ_MODELS = _model_list(GROQ_MODEL)
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 
@@ -49,29 +49,44 @@ OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 OPENAI_MODELS = _model_list(OPENAI_MODEL)
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 
-# HuggingFace 대체 모델입니다. (기존 c4ai-command-r-plus-08-2024는 라우터에서 삭제됐습니다.)
+# HuggingFace 모델입니다. (2026년 11월 무료 추론 종료로 PRO/크레딧 계정 전용)
 HUGGINGFACE_MODEL = os.getenv("HUGGINGFACE_MODEL", "CohereLabs/c4ai-command-a-03-2025")
 HUGGINGFACE_VISION_MODEL = os.getenv("HUGGINGFACE_VISION_MODEL", "CohereLabs/aya-vision-32b")
 HUGGINGFACE_API_URL = os.getenv("HUGGINGFACE_API_URL", "https://router.huggingface.co/v1/chat/completions")
 HUGGINGFACE_MODELS = _model_list(HUGGINGFACE_MODEL)
 
 # Google Gemini입니다. (OpenAI 호환 주소로 호출합니다.)
-# gemini-1.5-flash, gemini-2.0-flash는 구글이 서비스를 종료해서 뺐습니다.
-# gemini-3.8-flash는 지금 응답이 30초 넘게 걸려서 일부러 안 넣었습니다. 빨라지면 앞에 추가하면 됩니다.
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+# gemini-2.5-flash는 deprecated되어 Gemini 4(gemini-helium, gemini-4-hydrogen)와 Gemini 3.6/3.5-Flash-Lite로 교체했습니다.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-helium,gemini-4-hydrogen,gemini-3.6-flash,gemini-3.5-flash-lite")
 GEMINI_MODELS = _model_list(GEMINI_MODEL)
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
 
-# OpenRouter입니다. 무료 티어가 있고, OPENROUTER_API_KEY를 넣어야 후보에 들어갑니다.
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-oss-20b:free")
+# OpenRouter입니다. openrouter/free 라우터는 현재 가용한 무료 모델 중 비전·도구 지원 모델을 자동 선택합니다.
+OPENROUTER_MODEL = os.getenv(
+    "OPENROUTER_MODEL",
+    "openrouter/free,google/gemma-4-31b-it:free,nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3.5-lightning:free",
+)
 OPENROUTER_MODELS = _model_list(OPENROUTER_MODEL)
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+# Cloudflare Workers AI입니다. (매일 10,000 Neurons 무료; CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN 모두 설정 시 활성화)
+CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+CLOUDFLARE_MODEL = os.getenv(
+    "CLOUDFLARE_MODEL",
+    "@cf/google/gemma-4-26b-a4b-it,@cf/qwen/qwen3.8-27b,@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+)
+CLOUDFLARE_MODELS = _model_list(CLOUDFLARE_MODEL)
+CLOUDFLARE_API_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions"
+    if CLOUDFLARE_ACCOUNT_ID
+    else ""
+)
 
 # Ollama 로컬 LLM 서버입니다. 키 대신 OLLAMA_HOST(서버 주소)를 넣으면 후보에 들어갑니다.
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 OLLAMA_API_URL = f"{OLLAMA_HOST}/v1/chat/completions"
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gpt-oss:20b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:9b,gemma4:e4b")
 OLLAMA_MODELS = _model_list(OLLAMA_MODEL)
 
 # ──────────────────────────────────────────────

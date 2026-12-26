@@ -472,6 +472,117 @@ class Step5LearningEvalAndTasksTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_sched.call_args.args[0]["trace_id"], 42)
 
 
+class ModelRefreshAndCompatibilityTests(unittest.TestCase):
+    def test_default_models_use_verified_current_free_and_vision_models(self):
+        import config as cfg
+
+        self.assertEqual(cfg.GEMINI_MODELS[0], "gemini-helium")
+        self.assertNotIn("gemini-2.5-flash", cfg.GEMINI_MODELS)
+        self.assertEqual(cfg.OPENROUTER_MODELS[0], "openrouter/free")
+        self.assertNotIn("openai/gpt-oss-20b:free", cfg.OPENROUTER_MODELS)
+        self.assertIn("qwen/qwen3.8-27b", cfg.GROQ_MODELS)
+        self.assertIn("qwen/qwen4-35b-a3b", cfg.NVIDIA_MODELS)
+
+    def test_gemini_reasoning_effort_normalizes_for_gemini3_and_4(self):
+        self.assertEqual(ai_service._normalize_gemini_reasoning_effort("gemini-2.5-flash", "none"), "none")
+        self.assertEqual(ai_service._normalize_gemini_reasoning_effort("gemini-helium", "none"), "minimal")
+        self.assertEqual(ai_service._normalize_gemini_reasoning_effort("gemini-3.5-flash-lite", "none"), "minimal")
+        self.assertEqual(ai_service._normalize_gemini_reasoning_effort("gemini-4-hydrogen", "none"), "low")
+        self.assertEqual(ai_service._normalize_gemini_reasoning_effort("gemini-4-hydrogen", "minimal"), "low")
+        self.assertIsNone(ai_service._normalize_gemini_reasoning_effort("gemini-helium", None))
+
+    def test_gemini_400_reasoning_effort_retries_cleanly(self):
+        sent_bodies: list[dict] = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            sent_bodies.append(dict(json))
+            if "reasoning_effort" in json:
+                return ai_service.httpx.Response(400, text='{"error":{"message":"Invalid reasoning_effort"}}')
+            return ai_service.httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "재시도 성공!"}}]},
+            )
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gk"}, clear=True), \
+             patch.object(ai_service.httpx, "post", side_effect=fake_post):
+            res = ai_service._single_api_call_raw(
+                "gemini",
+                [{"role": "user", "content": "안녕"}],
+                model="gemini-helium",
+                reasoning_effort="none",
+            )
+        self.assertEqual(res["content"], "재시도 성공!")
+        self.assertEqual(len(sent_bodies), 2)
+        self.assertEqual(sent_bodies[0]["reasoning_effort"], "minimal")
+        self.assertNotIn("reasoning_effort", sent_bodies[1])
+
+    def test_vision_detection_covers_new_multimodal_models_and_skips_text_only(self):
+        self.assertTrue(ai_service._supports_vision_model("openrouter", "openrouter/free"))
+        self.assertTrue(ai_service._supports_vision_model("openrouter", "google/gemma-4-31b-it:free"))
+        self.assertFalse(ai_service._supports_vision_model("openrouter", "nvidia/nemotron-3.5-lightning:free"))
+        self.assertTrue(ai_service._supports_vision_model("nvidia", "qwen/qwen4-35b-a3b"))
+        self.assertTrue(ai_service._supports_vision_model("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"))
+        self.assertTrue(ai_service._supports_vision_model("cloudflare", "@cf/qwen/qwen3.8-27b"))
+        self.assertFalse(ai_service._supports_vision_model("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"))
+        self.assertTrue(ai_service._supports_vision_model("ollama", "qwen3.5:9b"))
+        self.assertFalse(ai_service._supports_vision_model("ollama", "gpt-oss:20b"))
+
+        captured: list[dict] = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            captured.append(json)
+            return ai_service.httpx.Response(200, json={"choices": [{"message": {"content": "이미지 확인"}}]})
+
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "ork"}, clear=True), \
+             patch.object(ai_service.httpx, "post", side_effect=fake_post):
+            ai_service._single_api_call_raw(
+                "openrouter",
+                [{"role": "user", "content": "이 사진 뭐야?"}],
+                image_urls=["https://example.com/a.png"],
+                model="openrouter/free",
+            )
+        self.assertIsInstance(captured[0]["messages"][-1]["content"], list)
+        self.assertEqual(captured[0]["messages"][-1]["content"][1]["type"], "image_url")
+
+    def test_cloudflare_provider_requires_account_and_handles_neuron_quota(self):
+        with patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "cftok"}, clear=True), \
+             patch.object(ai_service, "CLOUDFLARE_ACCOUNT_ID", ""):
+            self.assertFalse(ai_service._is_provider_configured("cloudflare"))
+
+        quota_resp = ai_service.httpx.Response(
+            429,
+            text='{"errors":[{"message":"You have used up your daily free allocation of 10,000 neurons."}]}',
+        )
+        with patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "cftok", "CLOUDFLARE_ACCOUNT_ID": "acct123"}, clear=True), \
+             patch.object(ai_service.httpx, "post", return_value=quota_resp) as mock_post:
+            self.assertTrue(ai_service._is_provider_configured("cloudflare"))
+            with self.assertRaises(ai_service.AIRateLimitError) as caught:
+                ai_service._single_api_call_raw(
+                    "cloudflare",
+                    [{"role": "user", "content": "안녕"}],
+                    model="@cf/qwen/qwen3.8-27b",
+                )
+        self.assertTrue(caught.exception.quota_exhausted)
+        self.assertIn("/accounts/acct123/ai/v1/chat/completions", mock_post.call_args.args[0])
+
+    def test_channel_thought_blocks_stripped_from_completion(self):
+        def fake_raw(provider, messages, **kwargs):
+            return {
+                "content": "<|channel>thought\n내부 추론\n<channel|>안녕! 반가워.",
+                "tool_calls": [],
+                "provider": provider,
+                "model": "gemma4:e4b",
+            }
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gk"}, clear=True), \
+             patch.object(ai_service, "_single_api_call_raw", side_effect=fake_raw):
+            ai_service._provider_cooldowns.clear()
+            ai_service._model_cooldowns.clear()
+            ai_service._rate_cooldowns.clear()
+            res = ai_service._request_chat_completion([{"role": "user", "content": "안녕"}])
+        self.assertEqual(res["content"], "안녕! 반가워.")
+
+
 if __name__ == "__main__":
     unittest.main()
 

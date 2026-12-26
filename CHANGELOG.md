@@ -2,6 +2,18 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [Model Refresh, Gemini 4 Compat & Vision Routing] - 2026-12-26
+### Updated & Fixed
+- **최신 무료·비전 모델 기본값 일괄 갱신 (`config.py`, `.env.example`, `scripts/test_ai_providers.py`)**:
+  - Gemini: deprecated `gemini-2.5-flash` → `gemini-helium,gemini-4-hydrogen,gemini-3.6-flash,gemini-3.5-flash-lite` (1M 컨텍스트·비전·도구 지원, 백그라운드는 `3.5-flash-lite` 우선).
+  - OpenRouter: 사라진 `openai/gpt-oss-20b:free` → `openrouter/free,google/gemma-4-31b-it:free,nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3.5-lightning:free`.
+  - Groq: 무료 잔존 3종(`openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b`) 모두 등록해 모델별 한도 분산.
+  - NVIDIA NIM: `qwen/qwen4-35b-a3b,nvidia/nemotron-3.5-super-vl-120b-a12b` (비전·1M 컨텍스트)로 최신화.
+  - Ollama: `qwen3.5:9b,gemma4:e4b`로 최신화.
+- **Gemini 3 / 4 `reasoning_effort` 400 오류 방지 (`services/ai_service.py`)**: OpenAI 호환 엔드포인트에서 `"none"` 미지원 모델(`gemini-helium`/`3.x` → `"minimal"`, 기타 Gemini 4 → `"low"`) 자동 매핑 및 400 거부 시 파라미터 제거 재시도 추가.
+- **멀티모달 비전 모델 판별 확장 (`services/ai_service.py`)**: `openrouter/free`, Gemma 4, Qwen 3.5/3.8/4, `-vl` 계열(OpenRouter/NVIDIA/Cloudflare/Ollama 멀티모달 포함)에서도 `image_url` 이미지 입력 전달.
+- **Cloudflare Workers AI 선택 연동 (`config.py`, `services/ai_service.py`)**: `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` 설정 시 무료 일일 10,000 Neurons OpenAI 호환 엔드포인트 자동 활성화.
+
 ## [Token Diet & Rate-Limit Resilience] - 2026-12-26
 ### Fixed & Optimized
 - **모듈/키 단위 쿨다운 버그 수정 (`services/ai_service.py`)**: 429/413 한도 초과 시 키 전체를 잠그던 문제를 `(provider, model, key_index)` 단위 쿨다운 및 `retry-after` 헤더 파싱으로 분리해 동일 키의 예비 모델(`gpt-oss-20b` 등)과 타 프로바이더로 즉시 페일오버되도록 개선.
