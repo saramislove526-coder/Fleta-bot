@@ -5,7 +5,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from cogs.utility import Utility
 from services import ai_service, deep_search, prompt_builder, web_search
 
 
@@ -222,39 +221,6 @@ class DeepSearchWiringAndSlashTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("검색 검토 요약", sent_messages[0]["content"])
         self.assertIn("[검색 검토 요약]", sent_messages[-1]["content"])
         self.assertIn("https://example.org/5080", text)
-
-    async def test_slash_search_deep_mode_shows_review_field(self):
-        cog = Utility(SimpleNamespace())
-        fake_deep = deep_search.DeepSearchResult(
-            context="[검색 검토 요약] 2단계 검색 검토\n\n[1] 비교 자료\n내용: 상세 비교 내용",
-            sources=[("비교 자료", "https://example.org/compare")],
-            engines=["Google News", "Wikipedia(ko)"],
-            items=[{
-                "title": "비교 자료",
-                "url": "https://example.org/compare",
-                "snippet": "상세 비교 내용입니다.",
-                "published_at": "2026-12-25",
-                "engine": "Google News",
-            }],
-            queries_run=["주제 A 비교", "주제 B 비교"],
-            review_summary="2단계 검색 검토 · 질의 2건 · 출처 1건 · 핵심 항목 확인됨",
-            pages_read=[],
-            passes=2,
-        )
-        ix = SimpleNamespace(
-            user=SimpleNamespace(display_name="테스터"),
-            response=SimpleNamespace(defer=AsyncMock()),
-            followup=SimpleNamespace(send=AsyncMock()),
-        )
-        with patch("services.deep_search.deep_search", return_value=fake_deep), \
-             patch("cogs.utility._request_generation", return_value="비교 요약 답변입니다 [1]"):
-            await Utility.search_command.callback(cog, ix, query="주제 A vs 주제 B 비교", mode="deep", ai_summary=True)
-
-        embed = ix.followup.send.await_args.kwargs["embed"]
-        self.assertIn("심층 검토 검색", embed.title)
-        self.assertEqual(embed.description, "비교 요약 답변입니다 [1]")
-        self.assertTrue(any("검토 결과" in f.name for f in embed.fields))
-        self.assertIn("딥서치 2단계", embed.footer.text)
 
 
 if __name__ == "__main__":

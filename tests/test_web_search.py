@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from cogs.events import Events
-from cogs.utility import Utility
 from services import ai_service, prompt_builder, web_search
 from services.grounding import find_unsupported_claims
 
@@ -317,34 +316,6 @@ class SearchWiringAndCommandTests(unittest.IsolatedAsyncioTestCase):
         mock_search.assert_not_called()
         self.assertIn(long_url, text)
         self.assertIn(f"[참조 링크: {long_url}]", stored[0][3])
-
-    async def test_slash_search_command_works_with_and_without_ai_key(self):
-        cog = Utility(SimpleNamespace())
-        bundle = web_search.SearchBundle(
-            context="[1] 서울 날씨\n출처: https://open-meteo.com\n내용: 현재 맑음 2°C",
-            sources=[("서울 날씨", "https://open-meteo.com")],
-            engines=["Open-Meteo"],
-            items=[{
-                "title": "서울 날씨",
-                "url": "https://open-meteo.com",
-                "snippet": "현재 맑음 2°C",
-                "published_at": "2026-12-25",
-                "engine": "Open-Meteo",
-            }],
-        )
-        ix = SimpleNamespace(
-            user=SimpleNamespace(display_name="테스터"),
-            response=SimpleNamespace(defer=AsyncMock()),
-            followup=SimpleNamespace(send=AsyncMock()),
-        )
-        with patch("services.web_search.search_web_details", return_value=bundle), \
-             patch("cogs.utility._request_generation", side_effect=RuntimeError("no ai key")):
-            await Utility.search_command.callback(cog, ix, query="서울 날씨", ai_summary=True)
-
-        sent_embed = ix.followup.send.await_args.kwargs["embed"]
-        self.assertIn("서울 날씨", sent_embed.title)
-        self.assertIn("Open-Meteo", sent_embed.footer.text)
-        self.assertEqual(len(sent_embed.fields), 1)
 
 
 if __name__ == "__main__":

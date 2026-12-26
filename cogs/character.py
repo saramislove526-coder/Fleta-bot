@@ -531,34 +531,6 @@ class Character(commands.Cog):
         embed = _build_embed(view._page_slice(), 0, view.total_pages)
         await interaction.response.send_message(embed=embed, view=view)
 
-    @character.command(name="current", description="현재 선택된 캐릭터 정보를 봅니다.")
-    async def current(self, interaction):
-        character = await asyncio.to_thread(
-            lambda uid: db.get_selected_character(uid) or db.get_official_fleta_character(),
-            interaction.user.id,
-        )
-        if not character:
-            await interaction.response.send_message("선택된 캐릭터가 없습니다. `/character select`로 먼저 선택해 주세요.", ephemeral=True)
-            return
-        value = await asyncio.to_thread(AffectionService.get, interaction.user.id, character["id"])
-        mood_state = await asyncio.to_thread(MoodService.get, interaction.user.id, character["id"])
-        embed = discord.Embed(title="🧠 현재 선택된 캐릭터", color=discord.Color.blurple())
-        if character["avatar"] and _is_valid_http_url(character["avatar"]):
-            embed.set_thumbnail(url=character["avatar"])
-        embed.add_field(name="이름", value=character["name"], inline=False)
-        embed.add_field(name="소개", value=character["description"] or "소개 없음", inline=False)
-        embed.add_field(name="성격", value=character["personality"] or "없음", inline=True)
-        embed.add_field(name="말투", value=character["speech"] or "없음", inline=True)
-        embed.add_field(name="🎭 현재 기분", value=f"{mood_state['label']} ({mood_state['intensity']}/100)", inline=True)
-        embed.add_field(name="세계관", value=character["world"] or "없음", inline=False)
-        embed.add_field(
-            name="💕 호감도",
-            value=f"**{value}/100** {affection_bar(value)}\n{AffectionService.get_level(value)}",
-            inline=False,
-        )
-        embed.set_footer(text="일반 채팅을 입력하면 이 캐릭터와 대화합니다.")
-        await interaction.response.send_message(embed=embed)
-
     async def _owned_character_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:

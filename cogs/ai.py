@@ -9,7 +9,6 @@ from services.memory import (
     clear_memories,
     delete_memory,
     get_memories_detailed,
-    retrieve_relevant_memories,
     save_memory,
 )
 from services.mood import MoodService
@@ -66,33 +65,6 @@ class AI(commands.Cog):
         embed.set_footer(text=f"캐릭터 #{character['id']} · 일반 채팅이나 멘션으로 대화할 수 있어요")
         await interaction.response.send_message(embed=embed)
 
-    @app_commands.command(name="learning", description="학습된 내 대화 선호와 피드백 통계를 확인합니다.")
-    async def learning(self, interaction: discord.Interaction):
-        character = await asyncio.to_thread(self._resolve_character, interaction.user.id)
-        if not character:
-            await interaction.response.send_message("선택된 캐릭터가 없습니다.", ephemeral=True)
-            return
-
-        prefs = await asyncio.to_thread(db.get_user_preferences, interaction.user.id, character["id"])
-        stats = await asyncio.to_thread(db.get_feedback_stats, interaction.user.id)
-
-        pref_text = "\n".join(
-            f"• `{r['pref_key']}`: {r['pref_value']} (신뢰도 {int(float(r['confidence']) * 100)}%)"
-            for r in prefs[:10]
-        ) or "아직 학습된 스타일 선호가 없습니다. 대화 중 피드백이나 요청을 주시면 자동으로 학습해요!"
-
-        embed = discord.Embed(title=f"🧠 {character['name']}의 학습 & 피드백 현황", color=discord.Color.teal())
-        embed.add_field(
-            name="📊 내 상호작용 통계",
-            value=(
-                f"총 기록: **{stats['total_traces']}회** · "
-                f"👍 **{stats['positive']}** · 👎 **{stats['negative']}** · 🔄 **{stats['regenerate']}**"
-            ),
-            inline=False,
-        )
-        embed.add_field(name="🎯 학습된 대화 선호", value=pref_text[:1024], inline=False)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
     @app_commands.command(name="clear", description="현재 캐릭터와의 대화 기록을 지웁니다.")
     async def clear(self, interaction):
         character = await asyncio.to_thread(db.get_selected_character, interaction.user.id)
@@ -146,29 +118,7 @@ class AI(commands.Cog):
             description="\n".join(lines),
             color=discord.Color.blurple(),
         )
-        embed.set_footer(text="`/memory search 검색어` 또는 `/memory remove 번호`로 관리할 수 있어요.")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @memory.command(name="search", description="저장된 기억 중에서 키워드·문맥으로 관련 기억을 검색합니다.")
-    @app_commands.describe(query="찾고 싶은 기억 키워드나 질문")
-    async def memory_search(self, interaction: discord.Interaction, query: str):
-        character = await asyncio.to_thread(self._resolve_character, interaction.user.id)
-        if not character:
-            await interaction.response.send_message("선택된 캐릭터가 없습니다.", ephemeral=True)
-            return
-        rows = await asyncio.to_thread(retrieve_relevant_memories, interaction.user.id, character["id"], query, 10)
-        if not rows:
-            await interaction.response.send_message(f"🔍 **'{query}'**와 관련된 기억을 찾지 못했어요.", ephemeral=True)
-            return
-        lines = [
-            f"`#{r['id']}` [{_CATEGORY_LABELS.get(r.get('category') or 'general', '일반')}] {truncate(r['memory'], 140)}"
-            for r in rows
-        ]
-        embed = discord.Embed(
-            title=f"🔍 기억 검색 결과: {truncate(query, 60)}",
-            description="\n".join(lines)[:3800],
-            color=discord.Color.blurple(),
-        )
+        embed.set_footer(text="`/memory add` 또는 `/memory remove 번호`로 관리할 수 있어요.")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @memory.command(name="add", description="현재 캐릭터에게 꼭 기억할 내용을 직접 추가합니다.")

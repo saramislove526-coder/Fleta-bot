@@ -2,6 +2,17 @@
 
 모든 주요 변경 내역은 이 파일에 기록됩니다.
 
+## [Slash Command Cleanup] - 2026-12-26
+### Removed
+- 일반 대화·도구 루프와 겹치거나 불필요한 슬래시 명령어 24개 정리(42개 → 18개):
+  - `cogs/utility.py` 및 `Fleta bot/cogs/utility.py` 제거 (`/dice`, `/choose`, `/poll`, `/avatar`, `/userinfo`, `/serverinfo`, `/ping`, `/translate`, `/calc`, `/gif`, `/summarize`, `/search`) 및 `bot.py` `COGS` 목록에서 제외.
+  - `cogs/alarms.py`: `/alarm list|add|cancel`, `/task add|list|cancel` 슬래시 그룹 제거(자연어 알람 예약·백그라운드 발송 루프는 유지).
+  - `cogs/ai.py`: `/learning`, `/memory search` 제거.
+  - `cogs/character.py`: `/character current` 제거(`/status`로 일원화).
+  - `cogs/admin.py`: `/log_channel`, `/chat_log_channel`, `/eval` 제거(CLI 평가 `scripts/run_eval.py`는 유지).
+### Updated
+- `cogs/help.py`: 남아 있는 핵심 18개 명령어와 자연어 대화 안내에 맞춰 도움말 갱신.
+
 ## [Fleta Intelligence Architecture & 512MB RAM Upgrade] - 2026-12-26
 ### Removed / Cleaned Up
 - 미사용 `services/document_classifier.py` 및 `Fleta bot/services/document_classifier.py` 제거.

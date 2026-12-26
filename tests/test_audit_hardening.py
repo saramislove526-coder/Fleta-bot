@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from cogs.ai import AI
-from cogs.alarms import Alarms
 from cogs.character import Character
 from cogs.events import Events
 from database import database as database_module
@@ -110,8 +109,7 @@ class AuditUIAndCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([c.name for c in choices], ["플레타"])
                 database.conn.close()
 
-    async def test_alarm_slash_commands_and_memory_autocomplete(self):
-        alarm_cog = Alarms(SimpleNamespace())
+    async def test_alarm_db_roundtrip_and_memory_autocomplete(self):
         ai_cog = AI(SimpleNamespace())
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             with patch.object(database_module, "DATABASE_PATH", Path(directory) / "alarms.db"):
@@ -120,22 +118,17 @@ class AuditUIAndCommandTests(unittest.IsolatedAsyncioTestCase):
                 database.set_selected_character(5, char_id)
                 database.add_memory(5, char_id, "초코 케이크를 좋아함", category="preference")
 
+                alarm_id = database.add_alarm(5, 888, 9999999999.0, "라면 물 끄기", 0)
+                self.assertEqual(len(database.get_user_alarms(5, 888)), 1)
+                self.assertTrue(database.cancel_alarm_by_id(5, alarm_id))
+                self.assertEqual(len(database.get_user_alarms(5, 888)), 0)
+
                 ix = SimpleNamespace(
                     user=SimpleNamespace(id=5),
                     channel=SimpleNamespace(id=888),
                     response=SimpleNamespace(send_message=AsyncMock()),
                 )
-                with patch("cogs.alarms.db", database), patch("cogs.ai.db", database):
-                    await Alarms.alarm_add.callback(alarm_cog, ix, minutes=30, note="라면 물 끄기", repeat="none")
-                    self.assertEqual(len(database.get_user_alarms(5, 888)), 1)
-
-                    ac_alarms = await alarm_cog.alarm_cancel_autocomplete(ix, "라면")
-                    self.assertEqual(len(ac_alarms), 1)
-                    alarm_id = ac_alarms[0].value
-
-                    await Alarms.alarm_cancel.callback(alarm_cog, ix, alarm_id=alarm_id)
-                    self.assertEqual(len(database.get_user_alarms(5, 888)), 0)
-
+                with patch("cogs.ai.db", database):
                     from services import memory as mem_mod
                     with patch.object(mem_mod, "db", database):
                         mem_ac = await ai_cog.memory_remove_autocomplete(ix, "초코")

@@ -1,7 +1,6 @@
 import asyncio
 import tempfile
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,9 +10,9 @@ import discord
 from cogs.alarms import Alarms
 from cogs.character import Character
 from cogs.events import Events
-from cogs.utility import Utility, safe_eval_math
 from database import database as database_module
 from services import ai_service, memory as memory_service, prompt_builder
+from utils.math_eval import safe_eval_math
 
 
 class Stage1DatabaseTests(unittest.TestCase):
@@ -143,22 +142,6 @@ class Stage1CogTests(unittest.IsolatedAsyncioTestCase):
             mock_db.delete_alarm.assert_called_once_with(1)
         bot.fetch_channel.assert_awaited_once_with(999)
         mock_channel.send.assert_awaited_once()
-
-    async def test_userinfo_works_in_dm_without_roles(self):
-        cog = Utility(SimpleNamespace())
-        dm_user = SimpleNamespace(
-            display_name="디엠유저",
-            id=55,
-            avatar=None,
-            created_at=datetime(2025, 1, 1, tzinfo=timezone.utc),
-            __str__=lambda self: "dmuser",
-        )
-        interaction = SimpleNamespace(
-            user=dm_user,
-            response=SimpleNamespace(send_message=AsyncMock()),
-        )
-        await Utility.userinfo.callback(cog, interaction)
-        interaction.response.send_message.assert_awaited_once()
 
     async def test_events_ignores_message_if_processing_starts_during_reply_fetch(self):
         bot_user = SimpleNamespace(id=999)
