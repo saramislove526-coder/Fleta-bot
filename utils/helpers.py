@@ -13,7 +13,8 @@ def sanitize_mentions(text: str) -> str:
     """모든 @멘션, @everyone, @here, 유저 멘션, 역할 멘션을 무력화하여 핑 알림 테러를 원천 차단합니다."""
     if not text:
         return text
-    text = re.sub(r"@(?=\S)", f"@{ZWSP}", text)
+    # URL 경로의 @(유튜브 채널 주소 등)는 멘션이 아니라서 그대로 둬야 링크가 깨지지 않습니다.
+    text = re.sub(r"(?<!/)@(?=\S)|@(?=(?:everyone|here)\b)", f"@{ZWSP}", text)
     return text
 
 

@@ -233,6 +233,21 @@ def _parse_retry_after(headers: Any) -> float | None:
     return None
 
 
+def _trim_cut_off_tail(text: str) -> str:
+    """토큰 한도로 끊긴 답변은 마지막으로 끝난 문장이나 줄까지만 남깁니다."""
+    body = text.rstrip()
+    cut = max(
+        (m.end() for m in re.finditer(r"[.!?。…~)\]]|[다요죠네야어지]\s*(?=\n)|\n", body)),
+        default=0,
+    )
+    if cut < len(body) * 0.4:
+        return body + "…"
+    trimmed = body[:cut].rstrip()
+    if trimmed.count("```") % 2:
+        trimmed += "\n```"
+    return trimmed
+
+
 def _is_rate_limit_error(status_code: int, response_text: str) -> bool:
     if status_code in (429, 413, 503):
         return True
@@ -397,6 +412,9 @@ def _single_api_call_raw(
         normalized_effort = _normalize_gemini_reasoning_effort(selected_model, reasoning_effort)
         if normalized_effort:
             payload["reasoning_effort"] = normalized_effort
+    elif provider == "groq" and "gpt-oss" in selected_model.lower():
+        # gpt-oss는 생각 단계가 답변 토큰 한도를 같이 써서, 줄이지 않으면 답이 중간에 잘립니다.
+        payload["reasoning_effort"] = "low"
 
     if tools:
         payload["tools"] = tools
@@ -440,7 +458,9 @@ def _single_api_call_raw(
                 or "request too large" in lower_txt
                 or ("too large" in lower_txt and "token" in lower_txt)
             )
-            quota_exhausted = any(
+            # Groq는 모델별 한도 초과 안내에도 billing 링크를 붙이므로, 모델 단위 한도는 키 전체를 막지 않습니다.
+            per_model_limit = "rate limit reached for model" in lower_txt
+            quota_exhausted = not per_model_limit and any(
                 kw in lower_txt
                 for kw in (
                     "exceeded your current quota",
@@ -477,8 +497,12 @@ def _single_api_call_raw(
         msg_obj = data["choices"][0]["message"]
         text = msg_obj.get("content") or ""
         tool_calls = msg_obj.get("tool_calls") or []
+        finish_reason = data["choices"][0].get("finish_reason")
     except (ValueError, KeyError, IndexError, TypeError) as error:
         raise AIServiceError(f"{provider} 응답 파싱 실패") from error
+
+    if finish_reason == "length" and text and not tool_calls:
+        text = _trim_cut_off_tail(text)
 
     if not (text and text.strip()) and not tool_calls:
         raise AIServiceError(f"{provider} 빈 응답")
@@ -899,6 +923,35 @@ def _revise_with_evidence(draft: str, evidence: str, question: str, unsupported:
     return _request_generation(messages, max_tokens=MAX_RESPONSE_TOKENS, temperature=0.0)
 
 
+_QUERY_STOPWORDS = frozenset({
+    "방법", "알려줘", "알려", "자세히", "설명해줘", "설명", "정리해줘", "정리", "누구야", "뭐야", "뭐임", "어떻게",
+    "해줘", "좀", "진짜", "그리고", "검색해줘", "검색", "찾아줘", "찾아봐", "플레타", "플레타야",
+    "누구", "누군지", "무엇", "어디", "언제", "어때", "알아", "있어", "뭔지",
+})
+# "엔비디아"처럼 이름이 아/야로 끝나는 경우가 많아 호격 조사는 떼지 않습니다.
+_JOSA_SUFFIX = re.compile(r"(?:에서|에게|한테|으로|이랑|하고|랑|로|은|는|이|가|을|를|의|도)$")
+
+
+def _search_is_off_topic(query: str, context: str, sources: list[tuple[str, str]]) -> bool:
+    """질문의 핵심 단어가 검색 자료에 거의 없으면 무관한 결과로 봅니다."""
+    tokens = []
+    for raw in re.findall(r"[가-힣a-z0-9]{2,}", (query or "").casefold()):
+        if raw in _QUERY_STOPWORDS:
+            continue
+        tok = _JOSA_SUFFIX.sub("", raw) if len(raw) > 2 else raw
+        if len(tok) >= 2 and tok not in _QUERY_STOPWORDS and tok not in tokens:
+            tokens.append(tok)
+    if not tokens:
+        return False
+    body = context or ""
+    # 깊은 검색의 검토 요약에는 검색어 자체가 들어 있어서, 번호 붙은 자료 부분만 봅니다.
+    if "[검색 검토 요약]" in body and "\n[1]" in body:
+        body = body[body.index("\n[1]"):]
+    haystack = (body + " " + " ".join(title for title, _url in sources)).casefold()
+    matched = sum(1 for tok in tokens if tok in haystack)
+    return matched < (1 if len(tokens) <= 2 else 2)
+
+
 def _verify_answer(
     answer: str,
     evidence: str | None,
@@ -966,12 +1019,23 @@ def _ai_affection_delta(user_id: int, character, user_message: str) -> int | Non
         return None
 
 
-def _format_response_with_sources(response: str, sources: list[tuple[str, str]], limit: int = 1900) -> str:
+def _format_response_with_sources(
+    response: str,
+    sources: list[tuple[str, str]],
+    limit: int = 1900,
+    *,
+    pinned_urls: set[str] | None = None,
+) -> str:
     """답변 아래에 출처 링크를 붙입니다."""
     lines = []
     seen_urls: set[str] = set()
+    # 답변이 [n]으로 인용한 자료만 보여 줍니다. 검색은 됐지만 답에 안 쓴 엉뚱한 자료는 붙이지 않습니다.
+    # 사용자가 직접 보낸 링크(pinned_urls)는 인용 표시가 없어도 남깁니다.
+    cited = {int(n) for n in re.findall(r"\[(\d{1,2})\]", response or "")}
     for index, (title, url) in enumerate(sources, start=1):
         if not url or url in seen_urls or len(url) > 550:
+            continue
+        if index not in cited and url not in (pinned_urls or ()):
             continue
         seen_urls.add(url)
         label = " ".join(title.split())[:45]
@@ -1211,6 +1275,11 @@ async def generate_response(
             search_result = await asyncio.to_thread(search_web, search_query)
             if search_result:
                 search_context, sources = search_result
+        if search_context and _search_is_off_topic(search_query, search_context, sources):
+            # 무관한 자료를 근거로 삼으면 "자료에서 확인이 안 돼"만 반복하고 엉뚱한 출처가 붙습니다.
+            log.info("검색 결과가 질문과 무관해 버립니다: %s", search_query[:80])
+            search_context = None
+            sources = []
 
     turn_mode = classify_turn_mode(
         user_utterance or original_message,
@@ -1381,7 +1450,9 @@ async def generate_response(
     )
 
     shown = f"{response}\n\n{accuracy_note}" if accuracy_note else response
-    full_response = _format_response_with_sources(shown, combined_sources)
+    full_response = _format_response_with_sources(
+        shown, combined_sources, pinned_urls={url for _title, url in webpage_sources}
+    )
     if extra_gifs and extra_gifs[0] not in full_response:
         full_response = f"{full_response}\n{extra_gifs[0]}"
 

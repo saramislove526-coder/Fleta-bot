@@ -38,7 +38,7 @@ class SearchIntegrationTests(unittest.TestCase):
         self.assertIn("이완용 관련 외부 검색 결과", messages[-1]["content"])
 
     def test_citation_links_survive_long_answers(self):
-        response = "답변" * 1000
+        response = "답변 [1] " + "답변" * 1000
         answer = _format_response_with_sources(
             response, [("역사자료", "https://example.org/article")],
         )

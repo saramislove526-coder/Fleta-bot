@@ -372,7 +372,7 @@ class Events(commands.Cog):
             alarm_intent = {"type": "list"}
         elif has_alarm_cue(user_question):
             alarm_intent = None
-            intent_coro = asyncio.to_thread(detect_alarm_intent, user_question)
+            intent_coro = asyncio.to_thread(detect_alarm_intent, user_question[:MAX_USER_INPUT_CHARS])
         else:
             alarm_intent = None
             intent_coro = None

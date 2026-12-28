@@ -37,6 +37,90 @@ class ProviderErrorTests(unittest.TestCase):
         self.assertIn("org_secret_detail", "\n".join(logs.output))
 
 
+class GroqAnswerQualityTests(unittest.TestCase):
+    """단체방에서 답이 끊기거나 엉뚱한 출처가 붙거나 전부 실패하던 문제의 회귀 테스트입니다."""
+
+    _GROQ_429 = (
+        '{"error":{"message":"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_x` '
+        'service tier `on_demand` on tokens per minute (TPM): Limit 8000, Used 7900, Requested 900. '
+        'Please try again in 6s. Need more tokens? Upgrade to Dev Tier today at '
+        'https://console.groq.com/settings/billing","type":"tokens","code":"rate_limit_exceeded"}}'
+    )
+
+    @staticmethod
+    def _ok(content: str, finish: str = "stop"):
+        return ai_service.httpx.Response(
+            200, json={"choices": [{"message": {"content": content}, "finish_reason": finish}]},
+        )
+
+    def test_one_model_limit_does_not_block_other_models_on_same_key(self):
+        responses = [ai_service.httpx.Response(429, text=self._GROQ_429), self._ok("응, 여기 있어!")]
+        with (
+            patch.dict("os.environ", {"GROQ_API_KEY": "test"}, clear=True),
+            patch.object(ai_service, "GROQ_MODELS", ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]),
+            patch.dict(ai_service._PROVIDER_MODELS, {"groq": ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]}),
+            patch.object(ai_service.httpx, "post", side_effect=responses) as post,
+        ):
+            ai_service._provider_cooldowns.clear()
+            ai_service._rate_cooldowns.clear()
+            ai_service._model_cooldowns.clear()
+            res = ai_service._request_chat_completion([{"role": "user", "content": "안녕"}])
+        self.assertEqual(res["content"], "응, 여기 있어!")
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "openai/gpt-oss-20b")
+        self.assertNotIn("groq#0", {k for k, v in ai_service._provider_cooldowns.items() if v > 0})
+
+    def test_gpt_oss_gets_low_reasoning_so_answers_are_not_cut(self):
+        with (
+            patch.dict("os.environ", {"GROQ_API_KEY": "test"}, clear=True),
+            patch.object(ai_service.httpx, "post", return_value=self._ok("답")) as post,
+        ):
+            ai_service._single_api_call_raw("groq", [{"role": "user", "content": "x"}], model="openai/gpt-oss-20b")
+        self.assertEqual(post.call_args.kwargs["json"]["reasoning_effort"], "low")
+
+    def test_length_cut_answer_ends_at_last_full_sentence(self):
+        cut = "PC에서는 GIF 탭을 누르면 돼.\n모바일에서도 같은 방식으로 이모티"
+        with (
+            patch.dict("os.environ", {"GROQ_API_KEY": "test"}, clear=True),
+            patch.object(ai_service.httpx, "post", return_value=self._ok(cut, "length")),
+        ):
+            res = ai_service._single_api_call_raw("groq", [{"role": "user", "content": "x"}], model="openai/gpt-oss-20b")
+        self.assertEqual(res["content"], "PC에서는 GIF 탭을 누르면 돼.")
+
+    def test_only_cited_sources_are_listed(self):
+        answer = ai_service._format_response_with_sources(
+            "채널 주소만 확인돼 [1].",
+            [("DJ FKU", "https://music.youtube.com/@djfku"), ("화웨이 기사", "https://example.com/huawei")],
+        )
+        self.assertIn("music.youtube.com/@djfku", answer)
+        self.assertNotIn("huawei", answer)
+
+    def test_uncited_search_results_are_not_attached(self):
+        answer = ai_service._format_response_with_sources(
+            "PC는 이모티콘 버튼의 GIF 탭에서 고르면 돼.",
+            [("금융소득 절세 전략", "https://news.example.com/finance")],
+        )
+        self.assertNotIn("참고 자료", answer)
+
+    def test_off_topic_search_results_are_detected(self):
+        finance = "[1] 금융소득·연금 수령 나눠서…세금 줄이는 전략\n출처: https://news.example.com/a\n내용: 뉴시스"
+        q = "디스코드에서 GIF 보내는 방법 PC랑 모바일 나눠서 자세히 알려줘"
+        self.assertTrue(ai_service._search_is_off_topic(q, finance, [("금융소득", "https://news.example.com/a")]))
+        nvidia = "[1] 젠슨 황 엔비디아 CEO, 파트너 행사 개최\n내용: 엔비디아 CEO 젠슨 황이"
+        self.assertFalse(ai_service._search_is_off_topic("엔비디아 CEO 누구야?", nvidia, []))
+        self.assertFalse(ai_service._search_is_off_topic("djfku 누구야?", "[1] DJ FKU - YouTube djfku", []))
+        deep = f"[검색 검토 요약] 실행한 검색어: {q}\n\n[1] 결제선생 나눠서 결제 출시"
+        self.assertTrue(ai_service._search_is_off_topic(q, deep, []))
+
+    def test_url_handles_survive_but_mentions_are_still_blocked(self):
+        from utils.helpers import ZWSP, sanitize_mentions
+
+        out = sanitize_mentions("https://youtube.com/@djfku <@123> @everyone https://x.com/@here")
+        self.assertIn("youtube.com/@djfku", out)
+        self.assertNotIn("<@123>", out)
+        self.assertNotIn(" @everyone", out)
+        self.assertIn(f"/@{ZWSP}here", out)
+
+
 class ScheduledTaskMentionTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_mention_works_but_ai_mentions_are_neutralized(self):
         channel = MagicMock(spec=discord.TextChannel)
