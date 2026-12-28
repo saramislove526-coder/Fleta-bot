@@ -164,7 +164,8 @@ class Alarms(commands.Cog):
                 defer_maintenance=True,
             )
             await channel.send(
-                sanitize_mentions(f"🤖 <@{task_row['user_id']}> **{task_row['title']}**\n{response_text}")[:1980],
+                # 작업 주인 멘션은 살리고, 제목·AI 응답에 섞인 멘션만 무력화한다
+                (f"🤖 <@{task_row['user_id']}> " + sanitize_mentions(f"**{task_row['title']}**\n{response_text}"))[:1980],
                 allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False),
             )
             await asyncio.to_thread(db.update_agent_task_run, task_row["id"], next_run, response_text[:500], next_status)

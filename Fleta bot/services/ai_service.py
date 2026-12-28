@@ -779,7 +779,9 @@ def _request_chat_completion(
             if res is not None:
                 return res
 
-    raise AIServiceError("모든 AI 프로바이더 접속에 실패했습니다: " + " | ".join(errors))
+    # 이 메시지는 채팅에 그대로 표시되므로 API 응답 원문은 로그에만 남긴다
+    log.error("모든 AI 프로바이더 접속 실패: %s", " | ".join(errors))
+    raise AIServiceError("모든 AI 프로바이더 접속에 실패했습니다. 잠시 후 다시 시도해 주세요.")
 
 
 _ORIGINAL_SINGLE_API_CALL = _single_api_call

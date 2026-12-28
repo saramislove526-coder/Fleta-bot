@@ -72,6 +72,8 @@ class Events(commands.Cog):
 
     # --- 유휴 상태 자동 대화 주제 ---
     async def cog_load(self):
+        # 슬래시 명령 오류는 봇 이벤트로 전달되지 않으므로 CommandTree에 직접 등록해야 한다
+        self.bot.tree.error(self.on_app_command_error)
         if IDLE_TOPIC_ENABLED:
             self.idle_topic_loop.start()
 
@@ -362,19 +364,20 @@ class Events(commands.Cog):
             idle_cutoff = now - (IDLE_TOPIC_COOLDOWN_MINUTES * 60 * 2)
             self.idle_starter_sent = {cid: ts for cid, ts in self.idle_starter_sent.items() if ts > idle_cutoff}
 
+        # 답장한 원문이 아니라 사용자가 직접 쓴 말로만 알람·GIF 의도를 판단한다
         intent_coro = None
-        if has_cancel_cue(prompt):
+        if has_cancel_cue(user_question):
             alarm_intent: dict | None = {"type": "cancel"}
-        elif has_list_cue(prompt):
+        elif has_list_cue(user_question):
             alarm_intent = {"type": "list"}
-        elif has_alarm_cue(prompt):
+        elif has_alarm_cue(user_question):
             alarm_intent = None
-            intent_coro = asyncio.to_thread(detect_alarm_intent, prompt)
+            intent_coro = asyncio.to_thread(detect_alarm_intent, user_question)
         else:
             alarm_intent = None
             intent_coro = None
 
-        gif_query = extract_gif_query(prompt)
+        gif_query = extract_gif_query(user_question)
         gif_coro = asyncio.to_thread(search_gif, gif_query) if gif_query else None
 
         self.processing_sessions.add(session_key)
@@ -515,8 +518,10 @@ class Events(commands.Cog):
         finally:
             self.processing_sessions.discard(session_key)
 
-    @commands.Cog.listener()
-    async def on_app_command_error(self, interaction: discord.Interaction, error):
+    async def on_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        # 자체 오류 처리기가 있는 명령은 이미 안내를 보냈으므로 중복 응답하지 않는다
+        if interaction.command is not None and interaction.command._has_any_error_handlers():
+            return
         if isinstance(error, app_commands.CommandOnCooldown):
             msg = f"⏳ 요청이 너무 빠릅니다. {error.retry_after:.1f}초 후에 다시 시도해 주세요."
         elif isinstance(error, app_commands.MissingPermissions):

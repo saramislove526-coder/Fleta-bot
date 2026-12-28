@@ -38,6 +38,14 @@ _SAFE_MATH_FUNCS = {
 }
 
 
+def _check_power(base: int | float, exponent: int | float) -> None:
+    """중첩 거듭제곱으로 메모리·CPU를 고갈시키는 수식을 계산 전에 차단한다."""
+    if abs(exponent) > 1000 or (abs(base) > 10000 and abs(exponent) > 20):
+        raise ValueError("Exponent too large")
+    if isinstance(base, int) and isinstance(exponent, int) and base.bit_length() * abs(exponent) > 40_000:
+        raise ValueError("Result too large")
+
+
 def safe_eval_math(expression: str) -> int | float:
     """Safely evaluate basic math expressions using AST without eval()."""
     expr = (expression or "").strip()
@@ -62,8 +70,7 @@ def safe_eval_math(expression: str) -> int | float:
             left = _eval(n.left, depth + 1)
             right = _eval(n.right, depth + 1)
             if isinstance(n.op, ast.Pow):
-                if abs(right) > 1000 or (abs(left) > 10000 and abs(right) > 20):
-                    raise ValueError("Exponent too large")
+                _check_power(left, right)
             return _SAFE_MATH_OPS[type(n.op)](left, right)
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and not n.keywords:
             func = _SAFE_MATH_FUNCS.get(n.func.id)
@@ -72,9 +79,8 @@ def safe_eval_math(expression: str) -> int | float:
             args = [_eval(arg, depth + 1) for arg in n.args]
             if not args or len(args) > 10:
                 raise ValueError("Invalid argument count")
-            if n.func.id == "pow" and len(args) == 2:
-                if abs(args[1]) > 1000 or (abs(args[0]) > 10000 and abs(args[1]) > 20):
-                    raise ValueError("Exponent too large")
+            if n.func.id == "pow" and len(args) >= 2:
+                _check_power(args[0], args[1])
             return func(*args)
         raise ValueError("Unsupported expression")
 
