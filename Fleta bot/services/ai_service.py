@@ -1071,8 +1071,9 @@ def _should_extract_facts_llm(user_id: int, user_utterance: str, fact_saved: boo
 
     now = time.monotonic()
     with _STATE_LOCK:
-        last_ts = _FACT_EXTRACT_COOLDOWNS.get(user_id, 0.0)
-        if now - last_ts < 45.0:
+        # monotonic()은 부팅 후 경과 초라서 기본값 0.0을 쓰면 부팅 직후 45초 동안 첫 추출까지 막힙니다.
+        last_ts = _FACT_EXTRACT_COOLDOWNS.get(user_id)
+        if last_ts is not None and now - last_ts < 45.0:
             return False
         if len(_FACT_EXTRACT_COOLDOWNS) > 500:
             cutoff = now - 300.0

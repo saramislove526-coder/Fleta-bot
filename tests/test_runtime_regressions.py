@@ -198,5 +198,15 @@ class ReplyIntentTests(unittest.IsolatedAsyncioTestCase):
         db.cancel_user_alarms.assert_called_once()
 
 
+class FactExtractCooldownTests(unittest.TestCase):
+    def test_first_extraction_allowed_right_after_boot(self):
+        # 리눅스 monotonic()은 부팅 후 경과 초 — 막 켜진 서버/CI에서도 첫 추출은 허용돼야 합니다.
+        ai_service._FACT_EXTRACT_COOLDOWNS.clear()
+        text = "요즘 나는 퇴근하고 러닝하는 데 푹 빠져있어"
+        with patch.object(ai_service.time, "monotonic", return_value=10.0):
+            self.assertTrue(ai_service._should_extract_facts_llm(202, text, fact_saved=False))
+            self.assertFalse(ai_service._should_extract_facts_llm(202, text, fact_saved=False))
+
+
 if __name__ == "__main__":
     unittest.main()
