@@ -117,6 +117,10 @@ async def main():
 
             await load_cogs()
 
+            from config import KLIPY_API_KEY
+            if not KLIPY_API_KEY.strip():
+                log.warning("KLIPY_API_KEY가 없어 GIF 요청이 대부분 실패합니다. 호스팅 환경 변수에 키를 넣어 주세요.")
+
             token = os.getenv("DISCORD_BOT_TOKEN")
 
             if not token:

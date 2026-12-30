@@ -230,6 +230,24 @@ class FactExtractCooldownTests(unittest.TestCase):
             self.assertFalse(ai_service._should_extract_facts_llm(202, text, fact_saved=False))
 
 
+class GifQueryTests(unittest.TestCase):
+    def test_extracts_topic_and_ignores_non_gif_words(self):
+        from services.gif_service import extract_gif_query
+
+        cases = {
+            "고양이 짤 보내줘": "고양이",
+            "웃긴 gif 줘": "웃긴",
+            "움짤 하나 줘봐": "funny",
+            "고질라 짤": "고질라",
+            "플레타야 강아지 움짤 좀 보내주세요": "강아지",
+            "gif 춤추는 사람": "춤추는 사람",
+            "나 이번에 월급 짤렸어": None,
+            "짤막하게 말해줘": None,
+        }
+        for text, expected in cases.items():
+            self.assertEqual(extract_gif_query(text), expected, text)
+
+
 class PeriodicBackupTests(unittest.IsolatedAsyncioTestCase):
     async def test_skips_startup_tick_then_backs_up(self):
         from cogs.admin import Admin

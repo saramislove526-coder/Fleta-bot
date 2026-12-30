@@ -57,7 +57,7 @@ HUGGINGFACE_MODELS = _model_list(HUGGINGFACE_MODEL)
 
 # Google Gemini입니다. (OpenAI 호환 주소로 호출합니다.)
 # gemini-2.5-flash는 deprecated되어 Gemini 4(gemini-helium, gemini-4-hydrogen)와 Gemini 3.6/3.5-Flash-Lite로 교체했습니다.
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-helium,gemini-3.5-flash-lite,gemini-3.6-flash,gemini-4-hydrogen")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-helium,gemini-3.6-flash,gemini-3.5-flash-lite")
 GEMINI_MODELS = _model_list(GEMINI_MODEL)
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")

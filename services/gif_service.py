@@ -47,13 +47,21 @@ def close_gif_http_client() -> None:
             _HTTP_CLIENT = None
 
 
+_GIF_WORD = r"(?:gif|움짤|짤방|짤)"
+_REQUEST_TAIL = (
+    r"(?:\s*(?:좀|하나|한\s*개|아무거나|부탁해|부탁|해\s*줘|보내\s*줘\s*봐|보내\s*줘|보내|보여\s*줘|"
+    r"찾아\s*줘|올려\s*줘|검색해\s*줘|내놔|띄워\s*줘|줘\s*봐|주세요|줄래요?|줘|봐|[!?.~]))+$"
+)
+
+
 def clean_search_term(term: str) -> str:
     """자연어 검색어에서 조사나 불필요한 요청 문구를 정제합니다."""
     q = (term or "").strip()
-    q = re.sub(r"^(?:나\s*|저\s*|제발\s*|혹시\s*)", "", q).strip()
-    q = re.sub(r"(?:보내줘|보여줘|줘|찾아줘|올려줘|검색해줘|내놔|띄워줘|해줘|부탁해)$", "", q).strip()
-    q = re.sub(r"(?:gif|움짤)$", "", q, flags=re.IGNORECASE).strip()
-    return q or term.strip()
+    q = re.sub(r"^(?:나\s*|저\s*|제발\s*|혹시\s*|플레타(?:야)?\s*)", "", q).strip()
+    q = re.sub(_REQUEST_TAIL, "", q).strip()
+    q = re.sub(rf"\s*{_GIF_WORD}$", "", q, flags=re.IGNORECASE).strip()
+    q = re.sub(_REQUEST_TAIL, "", q).strip()
+    return q
 
 
 def search_gif(query: str, limit: int = 20) -> str | None:
@@ -89,9 +97,14 @@ def search_gif(query: str, limit: int = 20) -> str | None:
             log.warning("Klipy API 호출 중 오류 (fallback 시도): %s", err)
 
     # 2. API 미설정 또는 실패 시 Klipy 웹페이지 폴백 스크래핑
+    # 주의: 웹페이지 폴백은 일부 인기 영어 검색어(cat, happy 등)만 결과가 담겨 와서 거의 실패합니다.
+    # GIF를 제대로 쓰려면 KLIPY_API_KEY 환경 변수가 필요합니다.
+    return _scrape_klipy(client, clean_q)
+
+
+def _scrape_klipy(client: httpx.Client, query: str) -> str | None:
     try:
-        scrape_url = f"https://klipy.com/search/{quote(clean_q)}"
-        resp = client.get(scrape_url)
+        resp = client.get(f"https://klipy.com/search/{quote(query)}")
         if resp.status_code == 200:
             clean_text = resp.text.replace(r"\/", "/").replace('\\"', '"')
             gifs = re.findall(r"https://static\.klipy\.com/ii/[^\s\"\'<>\\]+\.gif", clean_text)
@@ -100,32 +113,18 @@ def search_gif(query: str, limit: int = 20) -> str | None:
                 return random.choice(valid_gifs[:8])
     except Exception as err:
         log.warning("Klipy 스크래핑 폴백 오류: %s", err)
-
     return None
 
 
 def extract_gif_query(text: str) -> str | None:
     """유저의 메시지에서 GIF/움짤 요청 의도와 검색어를 감지합니다."""
     t = (text or "").strip()
-    if not re.search(r"\b(?:gif|움짤)\b|gif|움짤", t, re.IGNORECASE):
+    # '짤리다'·'짤막한' 같은 말은 제외하고, 단독 '짤'이나 요청이 붙은 '짤'만 GIF 요청으로 봅니다.
+    m = re.search(r"gif|움짤|짤방|짤(?=$|[\s!?.~]|보내|줘|좀|하나)", t, re.IGNORECASE)
+    if not m:
         return None
 
-    # 패턴 1: [검색어] (gif|움짤) (보내줘|보여줘|줘|찾아줘|내놔|띄워줘|올려줘)?
-    m1 = re.search(
-        r"^(?:플레타(?:야)?\s*)?(.+?)\s*(?:gif|움짤)\s*(?:보내줘|보여줘|줘|찾아줘|내놔|띄워줘|올려줘|검색해줘|해줘)?\s*$",
-        t,
-        re.IGNORECASE,
-    )
-    if m1 and m1.group(1).strip():
-        q = clean_search_term(m1.group(1).strip())
-        if q:
-            return q
-
-    # 패턴 2: (gif|움짤) [검색어]
-    m2 = re.search(r"^(?:플레타(?:야)?\s*)?(?:gif|움짤)\s+(.+)$", t, re.IGNORECASE)
-    if m2 and m2.group(1).strip():
-        q = clean_search_term(m2.group(1).strip())
-        if q:
-            return q
-
-    return None
+    before = clean_search_term(t[: m.start()])
+    after = clean_search_term(t[m.end():])
+    # 주제 없이 "움짤 하나 줘"처럼만 오면 무난한 반응 짤을 보냅니다.
+    return before or after or "funny"
