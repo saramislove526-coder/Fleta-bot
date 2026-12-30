@@ -121,6 +121,9 @@ _provider_rr_index = 0
 _provider_cooldowns: dict[str, float] = {}
 _model_cooldowns: dict[str, float] = {}
 _rate_cooldowns: dict[str, float] = {}
+# 연속 시간 초과 횟수(모델 단위). 계속 멈추는 모델이 10분마다 25초씩 답을 붙잡지 않게 쿨다운을 늘립니다.
+_model_timeout_strikes: dict[str, int] = {}
+_MAX_TIMEOUT_COOLDOWN_SECONDS = 6 * 3600.0
 _FACT_EXTRACT_COOLDOWNS: dict[int, float] = {}
 _ORIGINAL_HTTPX_POST = httpx.post
 _ORIGINAL_SEARCH_WEB = search_web
@@ -180,9 +183,10 @@ class AIRateLimitError(AIServiceError):
 class AIConfigError(AIServiceError):
     """API 키 누락, 모델 삭제, 크레딧 소진 등 반복 시도로 해결되지 않는 오류"""
 
-    def __init__(self, message: str, provider_wide: bool = False):
+    def __init__(self, message: str, provider_wide: bool = False, timed_out: bool = False):
         super().__init__(message)
         self.provider_wide = provider_wide
+        self.timed_out = timed_out
 
 
 def _split_keys(value: str) -> list[str]:
@@ -445,7 +449,7 @@ def _single_api_call_raw(
             payload.pop("tool_choice", None)
             response = _send(payload)
     except httpx.TimeoutException as err:
-        raise AIConfigError(f"{provider} 응답 시간 초과 ({effective_model})") from err
+        raise AIConfigError(f"{provider} 응답 시간 초과 ({effective_model})", timed_out=True) from err
     except httpx.HTTPError as err:
         raise AIServiceError(f"{provider} 서버 연결 문제: {err}") from err
 
@@ -745,6 +749,9 @@ def _request_chat_completion(
                 tool_calls = raw_res.get("tool_calls") or []
                 if cleaned or tool_calls:
                     log.info("AI 응답 성공 (프로바이더: %s, 모델: %s)", provider, model)
+                    if _model_timeout_strikes:
+                        with _STATE_LOCK:
+                            _model_timeout_strikes.pop(_model_key(provider, model), None)
                     return {
                         "content": cleaned,
                         "tool_calls": tool_calls,
@@ -777,9 +784,14 @@ def _request_chat_completion(
                         _provider_cooldowns[key_id] = time.time() + _CONFIG_COOLDOWN_SECONDS
                     cooled_this_round.add(key_id)
                 else:
-                    log.warning("프로바이더 [%s] 모델 [%s] 오류! %.0f분 모델 쿨다운: %s", provider, model, _CONFIG_COOLDOWN_SECONDS / 60, cfg_err)
+                    cd_secs = _CONFIG_COOLDOWN_SECONDS
                     with _STATE_LOCK:
-                        _model_cooldowns[_model_key(provider, model)] = time.time() + _CONFIG_COOLDOWN_SECONDS
+                        if getattr(cfg_err, "timed_out", False):
+                            strikes = _model_timeout_strikes.get(_model_key(provider, model), 0) + 1
+                            _model_timeout_strikes[_model_key(provider, model)] = strikes
+                            cd_secs = min(_CONFIG_COOLDOWN_SECONDS * (2 ** (strikes - 1)), _MAX_TIMEOUT_COOLDOWN_SECONDS)
+                        _model_cooldowns[_model_key(provider, model)] = time.time() + cd_secs
+                    log.warning("프로바이더 [%s] 모델 [%s] 오류! %.0f분 모델 쿨다운: %s", provider, model, cd_secs / 60, cfg_err)
                 errors.append(f"{provider}:{model} -> {cfg_err}")
                 continue
             except Exception as err:

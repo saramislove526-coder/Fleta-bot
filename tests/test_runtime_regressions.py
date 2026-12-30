@@ -69,6 +69,28 @@ class GroqAnswerQualityTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["json"]["model"], "openai/gpt-oss-20b")
         self.assertNotIn("groq#0", {k for k, v in ai_service._provider_cooldowns.items() if v > 0})
 
+    def test_repeated_timeouts_back_off_longer_and_reset_on_success(self):
+        models = ["slow-model", "fast-model"]
+        timeout = ai_service.httpx.TimeoutException("timed out")
+        with (
+            patch.dict("os.environ", {"GROQ_API_KEY": "test"}, clear=True),
+            patch.object(ai_service, "GROQ_MODELS", models),
+            patch.dict(ai_service._PROVIDER_MODELS, {"groq": models}),
+            patch.object(ai_service.httpx, "post", side_effect=[timeout, self._ok("1"), timeout, self._ok("2")]),
+        ):
+            for store in (ai_service._provider_cooldowns, ai_service._rate_cooldowns,
+                          ai_service._model_cooldowns, ai_service._model_timeout_strikes):
+                store.clear()
+            ai_service._request_chat_completion([{"role": "user", "content": "안녕"}])
+            first = ai_service._model_cooldowns["groq|slow-model"] - ai_service.time.time()
+            ai_service._model_cooldowns.clear()  # 쿨다운이 풀린 뒤 다시 시간 초과가 난 상황
+            ai_service._request_chat_completion([{"role": "user", "content": "안녕"}])
+            second = ai_service._model_cooldowns["groq|slow-model"] - ai_service.time.time()
+        self.assertAlmostEqual(first, 600, delta=5)
+        self.assertAlmostEqual(second, 1200, delta=5)
+        self.assertEqual(ai_service._model_timeout_strikes["groq|slow-model"], 2)
+        self.assertNotIn("groq|fast-model", ai_service._model_timeout_strikes)
+
     def test_gpt_oss_gets_low_reasoning_so_answers_are_not_cut(self):
         with (
             patch.dict("os.environ", {"GROQ_API_KEY": "test"}, clear=True),
