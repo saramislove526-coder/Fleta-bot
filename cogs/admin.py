@@ -1,16 +1,39 @@
 import asyncio
 import discord
 from discord import app_commands
-from discord.ext import commands
+import logging
 
-from config import DISCORD_GUILD_ID
+from discord.ext import commands, tasks
+
+from config import AUTO_DB_BACKUP, DB_BACKUP_INTERVAL_HOURS, DISCORD_GUILD_ID
 from database.database import db
 from utils.sync import clear_obsolete_global, sync_guild
+
+log = logging.getLogger(__name__)
 
 
 class Admin(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+
+    async def cog_load(self):
+        if AUTO_DB_BACKUP:
+            self.db_backup_loop.change_interval(hours=DB_BACKUP_INTERVAL_HOURS)
+            self.db_backup_loop.start()
+
+    async def cog_unload(self):
+        self.db_backup_loop.cancel()
+
+    @tasks.loop(hours=6)
+    async def db_backup_loop(self):
+        # 시작 직후 1회차는 건너뜁니다. 재시작이 잦으면 좋은 백업이 금방 밀려나기 때문입니다.
+        if self.db_backup_loop.current_loop == 0:
+            return
+        try:
+            path = await asyncio.to_thread(db.backup_database)
+            log.info("Periodic DB backup saved: %s", path)
+        except Exception:
+            log.exception("Periodic DB backup failed")
 
     @app_commands.command(name="sync", description="슬래시 명령어를 동기화합니다. (관리자)")
     @app_commands.checks.has_permissions(administrator=True)

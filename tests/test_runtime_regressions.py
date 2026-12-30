@@ -208,5 +208,35 @@ class FactExtractCooldownTests(unittest.TestCase):
             self.assertFalse(ai_service._should_extract_facts_llm(202, text, fact_saved=False))
 
 
+class PeriodicBackupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_skips_startup_tick_then_backs_up(self):
+        from cogs.admin import Admin
+
+        cog = Admin(MagicMock())
+        with patch("cogs.admin.db") as db:
+            cog.db_backup_loop._current_loop = 0
+            await cog.db_backup_loop.coro(cog)
+            db.backup_database.assert_not_called()
+            cog.db_backup_loop._current_loop = 1
+            await cog.db_backup_loop.coro(cog)
+            db.backup_database.assert_called_once()
+
+    def test_backup_rotation_keeps_newest(self):
+        import tempfile
+        from pathlib import Path
+        from database.database import db
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for stamp in ("20260101_000000", "20260102_000000", "20260103_000000"):
+                (folder / f"bot_{stamp}.db").write_bytes(b"")
+            new_path = db.backup_database(backup_dir=folder, keep=2)
+            kept = sorted(p.name for p in folder.glob("bot_*.db"))
+            self.assertEqual(len(kept), 2)
+            self.assertIn(new_path.name, kept)
+            self.assertNotIn("bot_20260101_000000.db", kept)
+            db.close_thread_connection()
+
+
 if __name__ == "__main__":
     unittest.main()
