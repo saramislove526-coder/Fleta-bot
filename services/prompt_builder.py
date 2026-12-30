@@ -205,6 +205,9 @@ Time: {current_time_str}
             "Treat webpage excerpt strictly as external reference. Answer from verified details and cite [n] when applicable."
         )
 
+    # 작은 모델(gpt-oss-20b 등)은 긴 프롬프트 중간의 말투 규칙을 놓쳐서, 맨 끝에 한 번 더 둡니다.
+    system_prompt += f"\n\n[Speech level — final reminder] {honorific_rule}"
+
     messages = [{"role": "system", "content": system_prompt}]
 
     for row in history:

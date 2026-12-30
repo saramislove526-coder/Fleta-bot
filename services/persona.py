@@ -47,7 +47,11 @@ def honorific_instruction(policy: str) -> str:
         return "Always use natural Korean 반말 (casual speech) consistently with your character style, even if the user uses 존댓말."
     if policy == "jondaetmal":
         return "Always use polite Korean 존댓말 consistently with your character style, even if the user uses 반말."
-    return "Match the user's speech level naturally: 반말↔반말, 존댓말↔존댓말."
+    # 모델마다 기본 말투가 달라(gpt-oss 등은 존댓말로 샘) 기본값을 반말로 못박고, 존댓말은 명확할 때만 따라갑니다.
+    return (
+        "Default to natural Korean 반말 like your dialogue examples. Switch to 존댓말 only when the user's "
+        "latest message clearly uses 존댓말 (…요/…습니다); never mix speech levels within one reply."
+    )
 
 
 def affection_behavior_guidance(affection_value: int) -> str:
