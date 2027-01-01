@@ -57,7 +57,7 @@ HUGGINGFACE_MODELS = _model_list(HUGGINGFACE_MODEL)
 
 # Google Gemini입니다. (OpenAI 호환 주소로 호출합니다.)
 # gemini-2.5-flash는 deprecated되어 Gemini 4(gemini-helium, gemini-4-hydrogen)와 Gemini 3.6/3.5-Flash-Lite로 교체했습니다.
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-helium,gemini-4-hydrogen,gemini-3.6-flash,gemini-3.5-flash-lite")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-helium,gemini-3.6-flash,gemini-3.5-flash-lite")
 GEMINI_MODELS = _model_list(GEMINI_MODEL)
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
@@ -129,6 +129,9 @@ ENABLE_STREAMING_EDIT = os.getenv("ENABLE_STREAMING_EDIT", "false").lower() == "
 AUTO_TASK_LOOP_ENABLED = os.getenv("AUTO_TASK_LOOP_ENABLED", "true").lower() == "true"
 ENABLE_EVAL_LOGGING = os.getenv("ENABLE_EVAL_LOGGING", "true").lower() == "true"
 AUTO_DB_BACKUP = os.getenv("AUTO_DB_BACKUP", "true").lower() == "true"
+# 실행 중 정기 백업 간격(시간)입니다. 종료 백업만으로는 강제 종료·서버 사고 때 백업이 안 남습니다.
+DB_BACKUP_INTERVAL_HOURS = max(1.0, float(os.getenv("DB_BACKUP_INTERVAL_HOURS", "6")))
+DB_BACKUP_KEEP = max(1, int(os.getenv("DB_BACKUP_KEEP", "8")))
 MAX_CACHED_TRANSCRIPT_CHARS = int(os.getenv("MAX_CACHED_TRANSCRIPT_CHARS", "16000"))
 
 # 유휴 상태 자동 대화 주제입니다. 도배 방지를 위해 기본은 꺼 둡니다.

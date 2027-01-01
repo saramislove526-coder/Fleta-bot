@@ -456,7 +456,9 @@ class Step5LearningEvalAndTasksTests(unittest.IsolatedAsyncioTestCase):
             "최신 AI 동향 요약입니다. 검색 근거를 바탕으로 핵심 변화와 활용 포인트를 차근차근 정리해 드렸어요.",
             {"level_changed": False, "character_id": 1, "_meta": dict(meta)},
         )
+        # '알려줘'가 알람 의도 판단(실제 AI 호출)을 깨워 테스트가 25초씩 걸리던 것을 막습니다.
         with patch("cogs.events.generate_response", new_callable=AsyncMock, return_value=ai_reply), \
+             patch("cogs.events.detect_alarm_intent", return_value=None), \
              patch.object(cog, "_schedule_maintenance") as mock_sched:
             await cog.on_message(message)
 

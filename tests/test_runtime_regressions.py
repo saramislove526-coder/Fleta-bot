@@ -69,6 +69,28 @@ class GroqAnswerQualityTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["json"]["model"], "openai/gpt-oss-20b")
         self.assertNotIn("groq#0", {k for k, v in ai_service._provider_cooldowns.items() if v > 0})
 
+    def test_repeated_timeouts_back_off_longer_and_reset_on_success(self):
+        models = ["slow-model", "fast-model"]
+        timeout = ai_service.httpx.TimeoutException("timed out")
+        with (
+            patch.dict("os.environ", {"GROQ_API_KEY": "test"}, clear=True),
+            patch.object(ai_service, "GROQ_MODELS", models),
+            patch.dict(ai_service._PROVIDER_MODELS, {"groq": models}),
+            patch.object(ai_service.httpx, "post", side_effect=[timeout, self._ok("1"), timeout, self._ok("2")]),
+        ):
+            for store in (ai_service._provider_cooldowns, ai_service._rate_cooldowns,
+                          ai_service._model_cooldowns, ai_service._model_timeout_strikes):
+                store.clear()
+            ai_service._request_chat_completion([{"role": "user", "content": "안녕"}])
+            first = ai_service._model_cooldowns["groq|slow-model"] - ai_service.time.time()
+            ai_service._model_cooldowns.clear()  # 쿨다운이 풀린 뒤 다시 시간 초과가 난 상황
+            ai_service._request_chat_completion([{"role": "user", "content": "안녕"}])
+            second = ai_service._model_cooldowns["groq|slow-model"] - ai_service.time.time()
+        self.assertAlmostEqual(first, 600, delta=5)
+        self.assertAlmostEqual(second, 1200, delta=5)
+        self.assertEqual(ai_service._model_timeout_strikes["groq|slow-model"], 2)
+        self.assertNotIn("groq|fast-model", ai_service._model_timeout_strikes)
+
     def test_gpt_oss_gets_low_reasoning_so_answers_are_not_cut(self):
         with (
             patch.dict("os.environ", {"GROQ_API_KEY": "test"}, clear=True),
@@ -196,6 +218,64 @@ class ReplyIntentTests(unittest.IsolatedAsyncioTestCase):
     async def test_users_own_words_still_trigger_alarm_actions(self):
         db, _ = await self._reply("알람 취소해줘", "안녕")
         db.cancel_user_alarms.assert_called_once()
+
+
+class FactExtractCooldownTests(unittest.TestCase):
+    def test_first_extraction_allowed_right_after_boot(self):
+        # 리눅스 monotonic()은 부팅 후 경과 초 — 막 켜진 서버/CI에서도 첫 추출은 허용돼야 합니다.
+        ai_service._FACT_EXTRACT_COOLDOWNS.clear()
+        text = "요즘 나는 퇴근하고 러닝하는 데 푹 빠져있어"
+        with patch.object(ai_service.time, "monotonic", return_value=10.0):
+            self.assertTrue(ai_service._should_extract_facts_llm(202, text, fact_saved=False))
+            self.assertFalse(ai_service._should_extract_facts_llm(202, text, fact_saved=False))
+
+
+class GifQueryTests(unittest.TestCase):
+    def test_extracts_topic_and_ignores_non_gif_words(self):
+        from services.gif_service import extract_gif_query
+
+        cases = {
+            "고양이 짤 보내줘": "고양이",
+            "웃긴 gif 줘": "웃긴",
+            "움짤 하나 줘봐": "funny",
+            "고질라 짤": "고질라",
+            "플레타야 강아지 움짤 좀 보내주세요": "강아지",
+            "gif 춤추는 사람": "춤추는 사람",
+            "나 이번에 월급 짤렸어": None,
+            "짤막하게 말해줘": None,
+        }
+        for text, expected in cases.items():
+            self.assertEqual(extract_gif_query(text), expected, text)
+
+
+class PeriodicBackupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_skips_startup_tick_then_backs_up(self):
+        from cogs.admin import Admin
+
+        cog = Admin(MagicMock())
+        with patch("cogs.admin.db") as db:
+            cog.db_backup_loop._current_loop = 0
+            await cog.db_backup_loop.coro(cog)
+            db.backup_database.assert_not_called()
+            cog.db_backup_loop._current_loop = 1
+            await cog.db_backup_loop.coro(cog)
+            db.backup_database.assert_called_once()
+
+    def test_backup_rotation_keeps_newest(self):
+        import tempfile
+        from pathlib import Path
+        from database.database import db
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for stamp in ("20260101_000000", "20260102_000000", "20260103_000000"):
+                (folder / f"bot_{stamp}.db").write_bytes(b"")
+            new_path = db.backup_database(backup_dir=folder, keep=2)
+            kept = sorted(p.name for p in folder.glob("bot_*.db"))
+            self.assertEqual(len(kept), 2)
+            self.assertIn(new_path.name, kept)
+            self.assertNotIn("bot_20260101_000000.db", kept)
+            db.close_thread_connection()
 
 
 if __name__ == "__main__":

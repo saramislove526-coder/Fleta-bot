@@ -10,16 +10,16 @@
 - **진입점**: `main.py` → `bot.py` (`discord.py` `commands.Bot`, Cog 기반 구조, `SIGINT`/`SIGTERM` 및 `/봇재시작` 지원, 종료 시 리소스 정리)
 - **Cog 계층** (`cogs/`):
   - `ai.py`: `/status`, `/clear`, `/memory list|add|remove(자동완성)|clear`
-  - `character.py`: `/character create|edit|list|public|current|select|delete` + 자동완성 + 포럼 채널 공개 게시 + 페이지네이션
+  - `character.py`: `/character create|edit|list|public|select|delete` + 자동완성 + 포럼 채널 공개 게시 + 페이지네이션
   - `events.py`: `on_message` 멘션/답장/이름 호출 처리, 유휴 자동 주제 말걸기, 자연어 알람/GIF 감지, Components V2 호감도·기분 카드 전송
-  - `alarms.py`: `/alarm list|add|cancel` + SQLite 기반 20초 주기 알람 루프 (1회성/매일/매주 반복, `fetch_channel` 폴백)
-  - `admin.py`: `/sync`, `/set_log_channel`, `/set_chat_log_channel`, `/호출설정`, `/봇재시작`
-  - `utility.py`: `/search`, `/summarize`, `/poll`, `/serverinfo`, `/userinfo`, `/avatar`, `/dice`, `/choose`, `/translate`, `/calc`, `/ping`, `/gif`
+  - `alarms.py`: 슬래시 명령 없음 — 자연어 알람("10분 뒤 알려줘")을 SQLite에 저장해 20초 주기로 발송 (1회성/매일/매주 반복, `fetch_channel` 폴백) + 예약 작업 자율 실행 루프(`autonomous_task_loop`, 슬래시 명령 없음)
+  - `admin.py`: `/sync`, `/set_log_channel`, `/set_chat_log_channel`, `/호출설정`, `/봇재시작` + 실행 중 정기 DB 백업 루프
   - `help.py`: `/help`
+  - (2026-12 `f1e32e3`에서 `utility.py`의 `/search`·`/translate`·`/calc`·`/gif` 등 중복 명령 제거 — 대화로 대체)
 - **서비스/데이터 계층** (`database/`, `services/`, `ui/`, `utils/`):
   - SQLite (`WAL` 모드, thread-local 연결, 인덱스) 기반 유저/캐릭터/기억/대화/요약/호감도/기분/알람/설정 저장
   - `MoodService` (`services/mood.py`): 추가 LLM 호출 없는 맥락·시간 감쇠 기반 캐릭터 기분 시스템
-  - 멀티 프로바이더 무료 우선 AI 폴백 체인 (`Upstage`, `Groq`, `NVIDIA`, `Gemini`, `OpenRouter`, `HuggingFace`, `Ollama` 우선, 유료 `OpenAI` 후순위) + 스레드 안전 라운드로빈/쿨다운 + `httpx.Client` 커넥션 풀
+  - 멀티 프로바이더 무료 우선 AI 폴백 체인 (`Gemini`, `Groq`, `Upstage`, `NVIDIA`, `OpenRouter`, `Cloudflare`, `HuggingFace`, `Ollama` 우선, 유료 `OpenAI` 후순위) + 스레드 안전 라운드로빈/쿨다운 + `httpx.Client` 커넥션 풀
   - 하이브리드 웹 검색(`services/web_search.py`, `services/deep_search.py`): Tavily/Naver(선택 키) + 무료 내장 엔진(Open-Meteo 날씨, 실시간 환율, Google 뉴스 KR RSS, 한·영 위키백과, DuckDuckGo IA) + 복합 질문 분해·결과 검토·본문 심층 열람 + 공개 웹페이지 본문 읽기 + 수치·날짜 근거 검증(`grounding.py`)
   - 유튜브 영상 인식(`services/youtube_service.py`): 직접 링크·멘션·답장(임베드/미캐시 메시지 포함)에서 제목·설명·자막·썸네일을 무료로 추출해 응답에 반영
 
@@ -62,7 +62,7 @@
 - [x] `bot.py` 및 `Fleta bot/bot.py` 종료·재시작 시 HTTP 커넥션 풀·SQLite 연결 정리(`finally`) 및 `cogs.utility` 누락 보완
 - [x] `.github/workflows/python-checks.yml`에서 `Fleta bot/` 전체 미러 파일 바이트 단위(`cmp`) 일치 검증 자동화
 - [ ] (선택) 상시 호스팅 배포 시 `Fleta bot/` 미러 디렉터리 제거 여부 및 `Dockerfile`/클라우드 패널 시작 명령 최종 확인
-- [ ] (선택) `config.py` 내 `KLIPY_API_KEY` 기본 폴백 키를 환경 변수 전용으로 전환 검토 (사용자 확인 후 진행)
+- [x] `config.py` 내 `KLIPY_API_KEY` 하드코딩 키 제거, 환경 변수 전용으로 전환 (`b9d3e22`)
 
 ### Stage 6 — Fleta Intelligence 아키텍처 & 512MB RAM 최적화 ✅ (완료)
 - [x] 512MB RAM 경량화(`Intents`·캐시 상한, 웹 스트리밍 250KB 제한, SQLite 2MB 페이지 캐시 및 FTS5 하이브리드 기억)
@@ -71,3 +71,14 @@
 - [x] `services/tools.py`·`services/agent_core.py` ReAct 에이전트 루프, 역할 기반 무료 모델 라우팅, 시맨틱 자기검증
 - [x] 👍/👎/🔄 피드백 UI(`ui/feedback_view.py`), 선호 학습(`services/learning.py`), 오프라인 Eval(`services/eval_suite.py`), `/task` 자율 작업 루프 및 단위/통합/오프라인 Eval 검증 완료
 
+
+### Stage 7 — 단체방 답변 품질·운영 안정화 (2026-12, `juhyuk` 브랜치)
+- [x] Groq 모델 단위 한도가 키 전체를 막던 문제, gpt-oss 답 잘림, 무관 검색·출처 고집, 유튜브 @링크 깨짐 수정 (`8734206`)
+- [x] 부팅 직후 45초간 사실 추출이 막히던 쿨다운 버그(CI 실패 원인) 수정 (`0580f42`)
+- [x] `requirements.txt` 버전 범위 고정, 실행 중 6시간마다 DB 자동 백업(`DB_BACKUP_INTERVAL_HOURS`, `DB_BACKUP_KEEP`)
+- [x] 모델마다 반말/존댓말이 섞이던 말투 고정 (auto = 기본 반말, 프롬프트 끝 재확인)
+- [x] 연속 시간 초과 모델 쿨다운 2배씩 증가(최대 6시간), 기본 Gemini 목록에서 응답 없는 `gemini-4-hydrogen` 제외
+- [x] GIF 요청 인식 개선(짤/보내주세요/주제 없는 요청), `KLIPY_API_KEY` 없으면 시작 시 경고
+- [x] CI 액션 v7·파이썬 3.11/3.14 매트릭스, 실제 AI를 부르던 느린 테스트 수정 (55초 → 5초)
+- [ ] 호스팅 서버에 `KLIPY_API_KEY` 등록 (키 없는 웹페이지 폴백은 거의 실패)
+- [ ] 호스팅 패널 시작 경로 확인 후 `Fleta bot/` 미러 디렉터리 제거 검토

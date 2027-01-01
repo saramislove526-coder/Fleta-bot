@@ -3,7 +3,7 @@ import sqlite3
 import threading
 import time
 
-from config import DATABASE_PATH, MAX_MEMORY_ITEMS
+from config import DATABASE_PATH, DB_BACKUP_KEEP, MAX_MEMORY_ITEMS
 
 SCHEMA_VERSION = 2
 
@@ -1030,7 +1030,7 @@ class Database:
             return cur.rowcount > 0
 
     # --- 백업 및 연결 정리 ---
-    def backup_database(self, backup_dir: Path | None = None, keep: int = 3) -> Path | None:
+    def backup_database(self, backup_dir: Path | None = None, keep: int = DB_BACKUP_KEEP) -> Path | None:
         if not DATABASE_PATH.exists():
             return None
         target_dir = backup_dir or (DATABASE_PATH.parent / "backups")

@@ -193,7 +193,7 @@ class Character(commands.Cog):
         honorific_policy="존댓말/반말 고정 정책 (선택)",
     )
     @app_commands.choices(honorific_policy=[
-        app_commands.Choice(name="자동 (유저 톤 맞춤)", value="auto"),
+        app_commands.Choice(name="자동 (기본 반말)", value="auto"),
         app_commands.Choice(name="반말 고정", value="banmal"),
         app_commands.Choice(name="존댓말 고정", value="jondaetmal"),
     ])
@@ -408,7 +408,7 @@ class Character(commands.Cog):
         honorific_policy="존댓말/반말 고정 정책 (선택)",
     )
     @app_commands.choices(honorific_policy=[
-        app_commands.Choice(name="자동 (유저 톤 맞춤)", value="auto"),
+        app_commands.Choice(name="자동 (기본 반말)", value="auto"),
         app_commands.Choice(name="반말 고정", value="banmal"),
         app_commands.Choice(name="존댓말 고정", value="jondaetmal"),
     ])
