@@ -10,6 +10,7 @@ from discord.ext import commands, tasks
 from cogs.alarms import describe_alarm
 from config import (
     CHANNEL_CONTEXT_ENABLED,
+    CHAT_LOG_CHANNEL_ID,
     CHAT_TRIGGER,
     CONVERSATION_TIMEOUT_SECONDS,
     FEEDBACK_BUTTONS_ENABLED,
@@ -26,6 +27,7 @@ from services.conversation_starter import create_topic_starter
 from services.gif_service import extract_gif_query, search_gif
 from services.intents import (
     detect_alarm_intent,
+    detect_voice_afk_intent,
     format_delay,
     has_alarm_cue,
     has_cancel_cue,
@@ -189,24 +191,48 @@ class Events(commands.Cog):
             details.insert(0, text)
         return "\n".join(details)
 
+    async def _resolve_log_channel(self, channel_id_str: str):
+        try:
+            channel_id_int = int(channel_id_str)
+        except (TypeError, ValueError):
+            log.warning("Invalid chat log channel ID: %s", channel_id_str)
+            return None
+        channel = self.bot.get_channel(channel_id_int)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id_int)
+            except discord.DiscordException:
+                log.exception("Failed to fetch chat log channel %s", channel_id_int)
+                return None
+        return channel
+
     async def _send_chat_log(self, message: discord.Message, question: str, response: str):
         # DM은 절대 서버 로그 채널로 전송하지 않으며, 길드별로 격리된 로그 채널만 조회한다
         if message.guild is None:
             return
-        channel_id = await asyncio.to_thread(db.get_chat_log_channel_id, message.guild.id)
-        if not channel_id:
-            return
-        try:
-            channel = self.bot.get_channel(int(channel_id))
-        except (TypeError, ValueError):
-            log.warning("Invalid chat log channel ID: %s", channel_id)
-            return
+        guild_id = message.guild.id
+        channel = None
+        raw_channel_id = await asyncio.to_thread(db.get_chat_log_channel_id, guild_id)
+        if isinstance(raw_channel_id, str) and raw_channel_id.strip():
+            channel = await self._resolve_log_channel(raw_channel_id.strip())
+        else:
+            legacy_getter = getattr(db, "get_legacy_chat_log_channel_id", None)
+            legacy_id = await asyncio.to_thread(legacy_getter) if callable(legacy_getter) else ""
+            candidates: list[tuple[str, bool]] = []
+            if isinstance(legacy_id, str) and legacy_id.strip():
+                candidates.append((legacy_id.strip(), True))
+            if CHAT_LOG_CHANNEL_ID:
+                candidates.append((str(CHAT_LOG_CHANNEL_ID), False))
+            for cand_id, from_legacy in candidates:
+                cand_ch = await self._resolve_log_channel(cand_id)
+                if cand_ch is not None and getattr(getattr(cand_ch, "guild", None), "id", None) == guild_id:
+                    channel = cand_ch
+                    if from_legacy:
+                        await asyncio.to_thread(db.set_chat_log_channel_id, guild_id, str(cand_ch.id))
+                    break
+
         if channel is None:
-            try:
-                channel = await self.bot.fetch_channel(int(channel_id))
-            except discord.DiscordException:
-                log.exception("Failed to fetch chat log channel %s", channel_id)
-                return
+            return
 
         embed = discord.Embed(title="채팅 로그", color=discord.Color.blurple())
         embed.add_field(name="사용자", value=f"{message.author} ({message.author.id})", inline=False)
@@ -216,7 +242,7 @@ class Events(commands.Cog):
         try:
             await channel.send(embed=embed)
         except discord.DiscordException:
-            log.exception("Failed to send chat log to channel %s", channel_id)
+            log.exception("Failed to send chat log to channel %s", getattr(channel, "id", "?"))
 
     def _schedule_maintenance(self, meta: dict) -> None:
         if not meta:
@@ -321,6 +347,33 @@ class Events(commands.Cog):
                 allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=False, replied_user=False),
             )
             return
+
+        voice_intent = detect_voice_afk_intent(user_question)
+        if voice_intent:
+            voice_cog = self.bot.get_cog("Voice") if self.bot is not None else None
+            if voice_cog is not None and callable(getattr(voice_cog, "handle_chat_command", None)):
+                self.processing_sessions.add(session_key)
+                self.user_cooldowns[message.author.id] = time.monotonic()
+                try:
+                    voice_reply = await voice_cog.handle_chat_command(message, voice_intent)
+                    safe_voice_reply = sanitize_mentions((voice_reply or "")[:1980])
+                    await message.reply(
+                        safe_voice_reply,
+                        mention_author=False,
+                        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=False, replied_user=False),
+                    )
+                    await self._send_chat_log(message, user_question, safe_voice_reply)
+                except discord.DiscordException as err:
+                    log.warning("Discord API error during voice AFK chat command: %s", err)
+                except Exception:
+                    log.exception("Voice AFK chat command error")
+                    try:
+                        await message.reply("통방 잠수 요청을 처리하는 중 오류가 발생했습니다.", mention_author=False)
+                    except discord.DiscordException:
+                        pass
+                finally:
+                    self.processing_sessions.discard(session_key)
+                return
 
         prompt = prompt[:MAX_USER_INPUT_CHARS]
 

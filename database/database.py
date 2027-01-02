@@ -570,6 +570,9 @@ class Database:
             return ""
         return self.get_setting(f"chat_log_channel_id:{guild_id}", "") or ""
 
+    def get_legacy_chat_log_channel_id(self) -> str:
+        return self.get_setting("chat_log_channel_id", "") or ""
+
     def set_chat_log_channel_id(self, guild_id: int, channel_id: str) -> None:
         self.set_setting(f"chat_log_channel_id:{guild_id}", str(channel_id or ""))
 
@@ -600,6 +603,52 @@ class Database:
             (key, value),
         )
         self.conn.commit()
+
+    def get_voice_afk_config(self, guild_id: int) -> dict | None:
+        import json
+
+        raw = self.get_setting(f"voice_afk:{int(guild_id)}")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, dict) or not data.get("channel_id"):
+            return None
+        return data
+
+    def set_voice_afk_config(self, guild_id: int, config: dict) -> None:
+        import json
+
+        payload = {
+            "channel_id": int(config["channel_id"]),
+            "auto_leave_empty": bool(config.get("auto_leave_empty", False)),
+            "self_mute": bool(config.get("self_mute", True)),
+            "self_deaf": bool(config.get("self_deaf", True)),
+            "requested_by": int(config["requested_by"]) if config.get("requested_by") else None,
+        }
+        self.set_setting(f"voice_afk:{int(guild_id)}", json.dumps(payload, ensure_ascii=False))
+
+    def clear_voice_afk_config(self, guild_id: int) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM settings WHERE key = ?", (f"voice_afk:{int(guild_id)}",))
+
+    def list_voice_afk_configs(self) -> list[tuple[int, dict]]:
+        import json
+
+        self.cursor.execute("SELECT key, value FROM settings WHERE key LIKE 'voice_afk:%'")
+        results: list[tuple[int, dict]] = []
+        for row in self.cursor.fetchall():
+            key = str(row["key"] or "")
+            try:
+                guild_id = int(key.split(":", 1)[1])
+                data = json.loads(row["value"])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("channel_id"):
+                results.append((guild_id, data))
+        return results
 
     # --- 대화 (비파괴 아카이빙) ---
     def add_conversation(self, user_id, character_id, role, content, guild_id=None, channel_id=None):

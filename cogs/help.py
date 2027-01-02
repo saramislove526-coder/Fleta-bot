@@ -36,6 +36,15 @@ class Help(commands.Cog):
             inline=False
         )
         embed.add_field(
+            name="🎧 음성 채널 (통방 잠수)",
+            value=(
+                "`/통방 잠수 [채널]` - 음성 채널에 들어가 조용히 자리를 지킵니다 (재시작 후에도 유지)\n"
+                "`/통방 나가기` · `/통방 상태` - 음성 채널 퇴장 및 현재 잠수 상태 확인\n"
+                "- 채팅으로도 `플레타 통방 잠수타`, `플레타 통방 나가`처럼 바로 요청할 수 있어요."
+            ),
+            inline=False
+        )
+        embed.add_field(
             name="⚙️ 관리자 전용",
             value=(
                 "`/sync` - 슬래시 명령어 동기화\n"
@@ -46,7 +55,7 @@ class Help(commands.Cog):
             ),
             inline=False
         )
-        embed.set_footer(text="검색·계산·번역·GIF·알람은 별도 명령어 없이 대화로 바로 요청해 보세요!")
+        embed.set_footer(text="검색·계산·번역·GIF·알람·통방 잠수는 별도 명령어 없이 대화로도 요청해 보세요!")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 

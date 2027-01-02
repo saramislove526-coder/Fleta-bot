@@ -37,7 +37,7 @@ bot = commands.Bot(
     intents=intents,
     help_command=None,
     max_messages=200,
-    member_cache_flags=discord.MemberCacheFlags.none(),
+    member_cache_flags=discord.MemberCacheFlags.from_intents(intents),
     allowed_mentions=discord.AllowedMentions(
         everyone=False,
         roles=False,
@@ -87,6 +87,7 @@ COGS = (
     "cogs.admin",
     "cogs.events",
     "cogs.alarms",
+    "cogs.voice",
     "cogs.help",
 )
 

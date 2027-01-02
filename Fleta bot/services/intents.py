@@ -1,5 +1,6 @@
-"""자연어 지시 인식: 대화 중 알람/타이머 요청을 알아듣는다."""
+"""자연어 지시 인식: 대화 중 알람/타이머 및 음성 채널(통방) 잠수 요청을 알아듣는다."""
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 
 from services.ai_service import _request_generation
@@ -14,6 +15,44 @@ ALARM_CUES = (
 )
 CANCEL_CUES = ("취소", "없애", "지워", "해제", "지워줘", "그만", "삭제")
 LIST_CUES = ("목록", "몇 개", "뭐 있", "뭐가 있", "보여줘", "확인")
+
+_VOICE_ROOM_RE = re.compile(r"(?:통방|통화방|음성\s*채널|보이스\s*방|보이스|음성방)")
+_VOICE_STATUS_RE = re.compile(
+    r"(?:어디\s*(?:있|야|계|니)|상태|몇\s*번|잠수\s*중\s*(?:이야|이니|인가|인지)|들어가\s*있(?:어|니|나))"
+)
+_VOICE_LEAVE_RE = re.compile(r"(?:나가|나와|퇴장|꺼져|나오|방\s*빼|접속\s*끊|연결\s*끊|끊어)")
+_VOICE_STOP_AFK_RE = re.compile(r"잠수\s*(?:그만|끝|해제|취소|멈춰|중단)")
+_VOICE_JOIN_RE = re.compile(
+    r"(?:잠수\s*(?:타|해|하자|좀|있어|부탁)?|들어와|들어가|들어오|입장|"
+    r"(?:^|\s)(?:와|가)(?:요|봐|줘|자)?(?=$|[\s!?.~])|와\s*줘|와줘|와\s*봐|오세요|자리\s*지켜|자리\s*좀|같이\s*있|대기\s*해|켜\s*놔)"
+)
+_VOICE_SELF_AFK_RE = re.compile(
+    r"(?:잠수\s*(?:좀\s*)?(?:탈게|탈래|할게|할래|타고\s*올게|다녀올게)|"
+    r"(?:^|\s)(?:나|내가|난|저는|제가)\s+(?:먼저\s+)?(?:통방|통화방|음성\s*채널|보이스\s*방|보이스|음성방)?.*?(?:나갈게|나갈래|갈게|갈래|잠수\s*(?:탈|할)))"
+)
+_VOICE_INFO_QUERY_RE = re.compile(
+    r"(?:어떻게|방법|왜\b|뭐야|무슨\s*뜻|마이크|소리\s*안|안\s*들려|끊겨|렉\b|권한\s*설정|설정\s*법)"
+)
+
+
+def detect_voice_afk_intent(user_message: str) -> dict | None:
+    """음성 채널(통방) 잠수/입장/퇴장/상태 확인 자연어 지시를 감지한다."""
+    text = " ".join((user_message or "").split()).strip()
+    if not text:
+        return None
+    if _VOICE_SELF_AFK_RE.search(text) or _VOICE_INFO_QUERY_RE.search(text):
+        return None
+
+    has_room = bool(_VOICE_ROOM_RE.search(text))
+    if has_room and _VOICE_STATUS_RE.search(text):
+        return {"action": "status"}
+    if (has_room and (_VOICE_LEAVE_RE.search(text) or _VOICE_STOP_AFK_RE.search(text))) or (
+        "잠수" in text and _VOICE_STOP_AFK_RE.search(text)
+    ):
+        return {"action": "leave"}
+    if has_room and _VOICE_JOIN_RE.search(text):
+        return {"action": "join"}
+    return None
 
 
 def has_alarm_cue(text: str) -> bool:

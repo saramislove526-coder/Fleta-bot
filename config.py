@@ -111,6 +111,7 @@ RESPONSE_TEMPERATURE = float(os.getenv("RESPONSE_TEMPERATURE", "0.85"))  # 잡�
 CHAT_TEMPERATURE_CAP = float(os.getenv("CHAT_TEMPERATURE_CAP", "0.85"))
 DISCORD_GUILD_ID = int(os.getenv("DISCORD_GUILD_ID", "0"))
 PUBLIC_CHARACTER_CHANNEL_ID = int(os.getenv("PUBLIC_CHARACTER_CHANNEL_ID", "0"))
+CHAT_LOG_CHANNEL_ID = int(os.getenv("CHAT_LOG_CHANNEL_ID", "0"))
 CHAT_TRIGGER = os.getenv("CHAT_TRIGGER", "플레타")  # 메시지를 이 이름으로 시작하면 봇이 대답합니다.
 CONVERSATION_TIMEOUT_SECONDS = int(os.getenv("CONVERSATION_TIMEOUT_SECONDS", "300"))
 # 사실 질문이나 "검색/최신/뉴스" 같은 말이 나오면 웹 검색을 합니다. 키가 없어도 무료 내장 검색이 동작합니다.
@@ -136,3 +137,7 @@ IDLE_TOPIC_ENABLED = os.getenv("IDLE_TOPIC_ENABLED", "false").lower() == "true"
 IDLE_TOPIC_INTERVAL_MINUTES = int(os.getenv("IDLE_TOPIC_INTERVAL_MINUTES", "10"))
 IDLE_TOPIC_MIN_IDLE_MINUTES = int(os.getenv("IDLE_TOPIC_MIN_IDLE_MINUTES", "30"))
 IDLE_TOPIC_COOLDOWN_MINUTES = int(os.getenv("IDLE_TOPIC_COOLDOWN_MINUTES", "120"))
+
+# 음성 채널(통방) 잠수 설정입니다.
+VOICE_AFK_EMPTY_TIMEOUT_SECONDS = int(os.getenv("VOICE_AFK_EMPTY_TIMEOUT_SECONDS", "180"))
+
